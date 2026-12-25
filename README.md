@@ -20,11 +20,22 @@ The latest release binaries can be found in the [release section](https://github
 ### Linux
 The application uses Python 3 and should work fine on Linux using libusb drivers.
 
-Clone or download this repository, then run the following commands:
+On modern Linux distributions (Ubuntu/Debian with Python 3.12+), install dependencies inside a Python virtual environment (`.venv`) to keep them isolated from your system Python and avoid `externally-managed-environment` (PEP 668) errors:
+
 ```bash
+git clone https://github.com/vrwallace/Sony-PMCA-RE.git
+cd Sony-PMCA-RE
+python3 -m venv .venv
+source .venv/bin/activate
 pip install -r requirements.txt  # to install the dependencies
-./pmca-console.py  # for the command line application
-./pmca-gui.py  # for the gui application
+python pmca-console.py  # for the command line application
+python pmca-gui.py  # for the gui application
+```
+
+If you encounter a USB `Access denied` error on Linux, run using the virtual environment's Python with `sudo` (or add a `udev` rule for Sony USB vendor ID `054c`):
+```bash
+sudo .venv/bin/python pmca-console.py info
+sudo -E .venv/bin/python pmca-gui.py
 ```
 
 ## Usage
