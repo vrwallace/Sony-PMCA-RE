@@ -70,6 +70,12 @@ There are two ways to use this:
 
 Note that this requires rebooting the camera to firmware update mode. You will be guided through this process.
 
+#### Lens Firmware Updates
+Sony E-mount lens firmware updates stay in Mass Storage mode without rebooting to a separate updater USB ID. Pass `--lens` on the CLI (or check **Lens firmware update** in the *Update firmware* tab of `pmca-gui`):
+```bash
+python pmca-console.py firmware --lens -f FirmwareData_user_Updater1_....dat
+```
+
 ### Service Mode
 Sony cameras have a USB mode called *senser mode*, which is used during servicing for calibration and other things. It can also be used to execute code on the running system.
 

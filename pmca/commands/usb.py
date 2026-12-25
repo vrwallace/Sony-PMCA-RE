@@ -353,13 +353,13 @@ def getFdat(device):
    return hdr.read() + payload.read()
 
 
-def firmwareUpdateCommand(file, driverName=None):
+def firmwareUpdateCommand(file, driverName=None, lens=False):
  offset, size = firmware.readDat(file)
 
  with importDriver(driverName) as driver:
   device = getDevice(driver)
   if device:
-   firmwareUpdateCommandInternal(driver, device, file, offset, size)
+   firmwareUpdateCommandInternal(driver, device, file, offset, size, lens=lens)
 
 
 def updaterShellCommand(model=None, fdatFile=None, driverName=None, complete=None):
@@ -392,7 +392,7 @@ def updaterShellCommand(model=None, fdatFile=None, driverName=None, complete=Non
    firmwareUpdateCommandInternal(driver, device, io.BytesIO(fdat), 0, len(fdat), complete)
 
 
-def firmwareUpdateCommandInternal(driver, device, file, offset, size, complete=None):
+def firmwareUpdateCommandInternal(driver, device, file, offset, size, complete=None, lens=False):
  if not isinstance(device, SonyUpdaterDevice) and not isinstance(device, SonyExtCmdDevice):
   print('Error: Cannot use camera in this mode. Please switch to MTP or mass storage mode.')
   return
@@ -407,7 +407,7 @@ def firmwareUpdateCommandInternal(driver, device, file, offset, size, complete=N
  if versions[1] != '9.99':
   print('Updating from version %s to version %s' % versions)
 
- if not isinstance(device, SonyUpdaterDevice):
+ if not isinstance(device, SonyUpdaterDevice) and not lens:
   print('Switching to updater mode')
   dev.switchMode()
 
@@ -431,6 +431,9 @@ def firmwareUpdateCommandInternal(driver, device, file, offset, size, complete=N
    firmwareUpdateCommandInternal(None, device, file, offset, size, complete)
 
  else:
+  if lens and not isinstance(device, SonyUpdaterDevice):
+   print('Preparing lens update mode')
+   dev.switchMode()
   print('Writing firmware')
   file.seek(offset)
   dev.writeFirmware(ProgressFile(file, size), size, complete)
