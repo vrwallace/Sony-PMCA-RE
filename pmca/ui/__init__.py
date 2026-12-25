@@ -4,7 +4,7 @@ import threading
 from queue import Queue, Empty
 from tkinter import *
 from tkinter.ttk import *
-from tkinter.filedialog import askopenfilename
+from tkinter.filedialog import askopenfilename, asksaveasfilename
 from tkinter.simpledialog import Dialog
 
 class UiRoot(Tk):

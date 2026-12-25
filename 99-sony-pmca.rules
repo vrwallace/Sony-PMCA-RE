@@ -1,0 +1,5 @@
+# Allow non-root USB access to Sony digital cameras (vendor ID 054c) for Sony-PMCA-RE.
+# Install with:
+#   sudo cp 99-sony-pmca.rules /etc/udev/rules.d/
+#   sudo udevadm control --reload-rules && sudo udevadm trigger
+SUBSYSTEM=="usb", ATTR{idVendor}=="054c", MODE="0666", TAG+="uaccess"

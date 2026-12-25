@@ -32,7 +32,12 @@ python pmca-console.py  # for the command line application
 python pmca-gui.py  # for the gui application
 ```
 
-If you encounter a USB `Access denied` error on Linux, run using the virtual environment's Python with `sudo` (or add a `udev` rule for Sony USB vendor ID `054c`):
+If you encounter a USB `Access denied` error on Linux, either install the included `udev` rule so your user can access Sony USB devices (`054c`) without `sudo`:
+```bash
+sudo cp 99-sony-pmca.rules /etc/udev/rules.d/
+sudo udevadm control --reload-rules && sudo udevadm trigger
+```
+Or run directly using the virtual environment's Python with `sudo`:
 ```bash
 sudo .venv/bin/python pmca-console.py info
 sudo -E .venv/bin/python pmca-gui.py
@@ -70,8 +75,15 @@ Sony cameras have a USB mode called *senser mode*, which is used during servicin
 
 Service mode has the best camera compatibility, but requires custom USB drivers.
 
-It is currently only supported in the command line application:
-* **pmca-console**: Run `pmca-console serviceshell`. There are commands available to dump the firmware and to execute Linux commands.
+There are two ways to use this:
+* **pmca-gui**: In the *Tweaks* tab, click *Start tweaking (service mode)* (or *Dump Backup.bin (service mode)* for a read-only backup).
+* **pmca-console**: Run `pmca-console serviceshell`. There are commands available to dump the firmware, execute Linux commands, and tweak settings.
+
+### Backup Safety & Inspection
+Whenever tweaks are applied, a timestamped copy of your original `Backup.bin` is automatically saved to `backups/` before writing changes to the camera. You can inspect any saved `Backup.bin` offline in human-readable form:
+```bash
+python pmca-console.py print_backup --summary backups/Backup_....bin
+```
 
 #### Windows Drivers
 To use service mode on Windows, custom drivers have to be installed using [Zadig](http://zadig.akeo.ie/):

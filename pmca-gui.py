@@ -39,8 +39,8 @@ class AppLoadTask(BackgroundTask):
   try:
    print('')
    return list(listApps().values())
-  except Exception:
-   traceback.print_exc()
+  except Exception as e:
+   print('Could not load app list (%s). Click Refresh when online.' % e)
 
  def doAfter(self, result):
   if result:
@@ -109,8 +109,7 @@ class FirmwareUpdateTask(BackgroundTask):
 
 class StartPlatformShellTask(BackgroundTask):
  def doBefore(self):
-  self.ui.startUpdaterShellButton.config(state=DISABLED)
-  self.ui.startSenserShellButton.config(state=DISABLED)
+  self.ui.setButtonsState(DISABLED)
 
  def do(self, arg):
   try:
@@ -138,8 +137,7 @@ class StartPlatformShellTask(BackgroundTask):
    backend.stop()
 
  def doAfter(self, result):
-  self.ui.startUpdaterShellButton.config(state=NORMAL)
-  self.ui.startSenserShellButton.config(state=NORMAL)
+  self.ui.setButtonsState(NORMAL)
 
 
 class StartUpdaterShellTask(StartPlatformShellTask):
@@ -152,6 +150,41 @@ class StartSenserShellTask(StartPlatformShellTask):
  """Task to run senserShellCommand() and open TweakDialog"""
  def start(self):
   senserShellCommand(complete=lambda dev: self.launchShell(SenserPlatformBackend(dev)))
+
+
+class DumpBackupTask(StartPlatformShellTask):
+ """Task to read Backup.bin via service mode and save it to disk"""
+ def doBefore(self):
+  outFile = asksaveasfilename(
+   title='Save Backup.bin',
+   initialfile='Backup.bin',
+   defaultextension='.bin',
+   filetypes=[('Backup files', '.bin'), ('All files', '.*')],
+  )
+  if not outFile:
+   return None
+  self.ui.setButtonsState(DISABLED)
+  return outFile
+
+ def do(self, outFile):
+  if not outFile:
+   return
+  try:
+   print('')
+   def saveBackup(dev):
+    backend = SenserPlatformBackend(dev)
+    backend.start()
+    try:
+     print('Reading Backup.bin...')
+     data = backend.getBackupData()
+     with open(outFile, 'wb') as f:
+      f.write(data)
+     print('Saved Backup.bin (%d bytes) to %s' % (len(data), outFile))
+    finally:
+     backend.stop()
+   senserShellCommand(complete=saveBackup)
+  except Exception:
+   traceback.print_exc()
 
 
 class TweakApplyTask(BackgroundTask):
@@ -196,6 +229,12 @@ class MainUi(UiRoot):
   self.logText.text.configure(state=DISABLED)
   self.logText.pack(fill=BOTH, expand=True)
 
+  logControls = Frame(self, padding=(5, 4))
+  logControls.pack(fill=X)
+  Button(logControls, text='Copy log', command=self.copyLog).pack(side=LEFT)
+  Button(logControls, text='Save log...', command=self.saveLog).pack(side=LEFT, padx=(5, 0))
+  Button(logControls, text='Clear log', command=self.clearLog).pack(side=RIGHT)
+
   self.redirectStreams()
 
  def log(self, msg):
@@ -203,6 +242,27 @@ class MainUi(UiRoot):
   self.logText.text.insert(END, msg)
   self.logText.text.configure(state=DISABLED)
   self.logText.text.see(END)
+
+ def copyLog(self):
+  content = self.logText.text.get('1.0', END)
+  self.clipboard_clear()
+  self.clipboard_append(content)
+
+ def saveLog(self):
+  fn = asksaveasfilename(
+   title='Save log',
+   initialfile='pmca-log.txt',
+   defaultextension='.txt',
+   filetypes=[('Text files', '.txt'), ('All files', '.*')],
+  )
+  if fn:
+   with open(fn, 'w', encoding='utf-8') as f:
+    f.write(self.logText.text.get('1.0', END))
+
+ def clearLog(self):
+  self.logText.text.configure(state=NORMAL)
+  self.logText.text.delete('1.0', END)
+  self.logText.text.configure(state=DISABLED)
 
  def redirectStreams(self):
   for stream in ['stdout', 'stderr']:
@@ -319,6 +379,14 @@ class UpdaterShellFrame(UiFrame):
   self.startSenserShellButton = Button(self, text='Start tweaking (service mode)', command=StartSenserShellTask(self).run, padding=5)
   self.startSenserShellButton.pack(fill=X, pady=(5, 0))
 
+  self.dumpBackupButton = Button(self, text='Dump Backup.bin (service mode)', command=DumpBackupTask(self).run, padding=5)
+  self.dumpBackupButton.pack(fill=X, pady=(5, 0))
+
+ def setButtonsState(self, state):
+  self.startUpdaterShellButton.config(state=state)
+  self.startSenserShellButton.config(state=state)
+  self.dumpBackupButton.config(state=state)
+
 
 class TweakDialog(UiDialog):
  def __init__(self, parent, tweakInterface, endFlag=None):
@@ -334,10 +402,28 @@ class TweakDialog(UiDialog):
   self.boxFrame = Frame(tweakFrame)
   self.boxFrame.pack(fill=BOTH, expand=True)
 
+  self.saveBackupButton = Button(top, text='Save Backup.bin...', command=self.saveBackup, padding=5)
+  self.saveBackupButton.pack(fill=X, pady=(5, 0))
+
   self.applyButton = Button(top, text='Apply', command=TweakApplyTask(self).run, padding=5)
-  self.applyButton.pack(fill=X)
+  self.applyButton.pack(fill=X, pady=(5, 0))
 
   self.updateStatus()
+
+ def saveBackup(self):
+  if not self.tweakInterface.backupPatch:
+   return
+  fn = asksaveasfilename(
+   title='Save Backup.bin',
+   initialfile='Backup.bin',
+   defaultextension='.bin',
+   filetypes=[('Backup files', '.bin'), ('All files', '.*')],
+  )
+  if fn:
+   data = self.tweakInterface.backupPatch.file.getvalue()
+   with open(fn, 'wb') as f:
+    f.write(data)
+   print('Saved Backup.bin (%d bytes) to %s' % (len(data), fn))
 
  def updateStatus(self):
   for child in self.boxFrame.winfo_children():
@@ -352,7 +438,7 @@ class TweakDialog(UiDialog):
   self.updateStatus()
 
  def setState(self, state):
-  for widget in self.boxFrame.winfo_children() + [self.applyButton]:
+  for widget in self.boxFrame.winfo_children() + [self.saveBackupButton, self.applyButton]:
    widget.config(state=state)
 
  def cancel(self, event=None):

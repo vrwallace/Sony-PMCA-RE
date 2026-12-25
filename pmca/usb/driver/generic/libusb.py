@@ -1,9 +1,16 @@
 """A wrapper to use libusb. Default on linux, on Windows you have to install a generic driver for your camera"""
 
+import sys
 import usb.core
 import usb.util
 
 from . import *
+
+def _formatUsbError(e):
+ msg = str(e)
+ if sys.platform.startswith('linux') and (getattr(e, 'errno', None) == 13 or 'Access denied' in msg):
+  return msg + '\nHint: USB permission denied. Run with sudo (.venv/bin/python) or install 99-sony-pmca.rules into /etc/udev/rules.d/ and reload udev.'
+ return msg
 
 class _UsbContext(BaseUsbContext):
  def __init__(self, name, classType, driverClass):
@@ -67,7 +74,10 @@ class UsbBackend(BaseUsbBackend):
   return self.dev.idVendor, self.dev.idProduct
 
  def getEndpoints(self):
-  return self.dev.get_active_configuration()[(0, 0)]
+  try:
+   return self.dev.get_active_configuration()[(0, 0)]
+  except usb.core.USBError as e:
+   raise GenericUsbException(_formatUsbError(e)) from e
 
  def reset(self):
   try:
@@ -75,6 +85,8 @@ class UsbBackend(BaseUsbBackend):
     self.dev.detach_kernel_driver(0)
   except NotImplementedError:
    pass
+  except usb.core.USBError as e:
+   raise GenericUsbException(_formatUsbError(e)) from e
 
  def clearHalt(self, ep):
   self.dev.clear_halt(ep)
@@ -83,22 +95,22 @@ class UsbBackend(BaseUsbBackend):
   try:
    return self.dev.read(ep, length, timeout).tobytes()
   except usb.core.USBError as e:
-   raise GenericUsbException(str(e)) from e
+   raise GenericUsbException(_formatUsbError(e)) from e
 
  def write(self, ep, data):
   try:
    self.dev.write(ep, data)
   except usb.core.USBError as e:
-   raise GenericUsbException(str(e)) from e
+   raise GenericUsbException(_formatUsbError(e)) from e
 
  def classInterfaceRequestOut(self, request, value, index, data=b''):
   try:
    self.dev.ctrl_transfer(usb.util.CTRL_OUT | usb.util.CTRL_TYPE_CLASS | usb.util.CTRL_RECIPIENT_INTERFACE, request, value, index, data)
   except usb.core.USBError as e:
-   raise GenericUsbException(str(e)) from e
+   raise GenericUsbException(_formatUsbError(e)) from e
 
  def vendorRequestOut(self, request, value, index, data=b''):
   try:
    self.dev.ctrl_transfer(usb.util.CTRL_OUT | usb.util.CTRL_TYPE_VENDOR | usb.util.CTRL_RECIPIENT_OTHER, request, value, index, data)
   except usb.core.USBError as e:
-   raise GenericUsbException(str(e)) from e
+   raise GenericUsbException(_formatUsbError(e)) from e

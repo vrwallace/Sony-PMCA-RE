@@ -306,9 +306,24 @@ def installCommand(driverName=None, apkFile=None, appPackage=None, outFile=None)
 
 def appSelectionCommand():
  apps = list(listApps().values())
+ if not apps:
+  print('No apps available')
+  return None
  for i, app in enumerate(apps):
   print(' [%2d] %s' % (i+1, app.package))
- i = int(input('Enter number of app to install (0 to abort): '))
+ while True:
+  try:
+   raw = input('Enter number of app to install (0 to abort): ').strip()
+   i = int(raw)
+  except ValueError:
+   print('Please enter a valid number between 0 and %d.' % len(apps))
+   continue
+  except (KeyboardInterrupt, EOFError):
+   print('')
+   return None
+  if 0 <= i <= len(apps):
+   break
+  print('Please enter a number between 0 and %d.' % len(apps))
  if i != 0:
   pkg = apps[i - 1].package
   print('')

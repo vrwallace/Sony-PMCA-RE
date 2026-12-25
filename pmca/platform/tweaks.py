@@ -1,4 +1,7 @@
 import abc
+from datetime import datetime
+import os
+import re
 
 from .backend import *
 from .backup import *
@@ -174,9 +177,56 @@ class TweakInterface:
    if tweak.available():
     yield name, desc, tweak.enabled(), tweak.strValue()
 
- def apply(self):
+ def _saveBackupSnapshot(self, patch, backupDir=None):
+  rawData = patch.file.getvalue()
+  label = 'camera'
+  try:
+   bi = BackupInterface(patch)
+   model = bi.readProp('modelName').decode('latin1').rstrip('\0').strip()
+   if model:
+    label = model
+   else:
+    region = patch.getRegion().strip()
+    if region:
+     label = region
+  except Exception:
+   try:
+    region = patch.getRegion().strip()
+    if region:
+     label = region
+   except Exception:
+    pass
+
+  safeLabel = re.sub(r'[^A-Za-z0-9._-]+', '_', label).strip('_') or 'camera'
+  timestamp = datetime.now().strftime('%Y%m%d_%H%M%S')
+  filename = 'Backup_%s_%s.bin' % (safeLabel, timestamp)
+
+  targetDirs = [backupDir] if backupDir else [
+   os.path.join(os.getcwd(), 'backups'),
+   os.path.join(os.path.expanduser('~'), 'Sony-PMCA-RE-backups'),
+  ]
+  lastError = None
+  for d in targetDirs:
+   try:
+    os.makedirs(d, exist_ok=True)
+    outPath = os.path.join(d, filename)
+    with open(outPath, 'wb') as f:
+     f.write(rawData)
+    print('Saved backup snapshot to %s' % outPath)
+    return outPath
+   except OSError as e:
+    lastError = e
+  print('Warning: Could not save backup snapshot: %s' % lastError)
+  return None
+
+ def apply(self, backupDir=None):
   if self.backupPatch:
+   changes = self.backupPatch.getPatch()
+   if not changes:
+    print('No tweak changes to apply')
+    return
    patch = BackupPatchDataInterface(self.backend)
-   patch.setPatch(self.backupPatch.getPatch())
+   self._saveBackupSnapshot(patch, backupDir=backupDir)
+   patch.setPatch(changes)
    patch.setProtection(True)
    patch.apply()

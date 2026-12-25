@@ -45,6 +45,7 @@ def main():
  updaterShellMode.add_argument('-f', dest='fdatFile', type=argparse.FileType('rb'), help='firmware file')
  updaterShellMode.add_argument('-m', dest='model', help='model name')
  serviceShell = subparsers.add_parser('serviceshell', description='Launch service mode shell')
+ serviceShell.add_argument('-d', dest='driver', choices=drivers, help='specify the driver')
  guessFirmware = subparsers.add_parser('guess_firmware', description='Guess the applicable firmware file')
  guessFirmware.add_argument('-d', dest='driver', choices=drivers, help='specify the driver')
  guessFirmware.add_argument('-f', dest='file', type=argparse.FileType('rb'), required=True, help='input file')
@@ -61,6 +62,7 @@ def main():
  wifi.add_argument('-f', dest='file', type=argparse.FileType('w'), help='store current settings to file')
  wifi.add_argument('-w', dest='write', type=argparse.FileType('r'), help='program camera settings from file')
  printBackup = subparsers.add_parser('print_backup', description='Print the contents of a Backup.bin file')
+ printBackup.add_argument('-s', '--summary', action='store_true', help='print a human-readable summary of known settings')
  printBackup.add_argument('backupFile', metavar='Backup.bin', type=argparse.FileType('rb'), help='backup file')
 
  args = parser.parse_args()
@@ -85,7 +87,7 @@ def main():
  elif args.command == 'updatershell':
   updaterShellCommand(args.model, args.fdatFile, args.driver)
  elif args.command == 'serviceshell':
-  senserShellCommand()
+  senserShellCommand(args.driver)
  elif args.command == 'guess_firmware':
   guessFirmwareCommand(args.file, args.driver)
  elif args.command == 'gps':
@@ -95,7 +97,7 @@ def main():
  elif args.command == 'wifi':
   wifiCommand(args.write, args.file, args.multi, args.driver)
  elif args.command == 'print_backup':
-  printBackupCommand(args.backupFile)
+  printBackupCommand(args.backupFile, summary=args.summary)
  else:
   parser.print_usage()
 
