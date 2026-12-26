@@ -1,5 +1,7 @@
 #!/usr/bin/env python3
 """A simple gui interface"""
+import base64
+import os
 import sys
 import traceback
 import webbrowser
@@ -785,7 +787,7 @@ class MediaImportFrame(UiFrame):
   self.importBtn.pack(fill=X, pady=(5, 0))
   ToolTip(self.importBtn, 'Copy (and optionally merge/remux) all checked videos and photos to the destination folder.')
 
-  self.run(self.autoDetect)
+  self.run(lambda: self.autoDetect(quiet=True))
 
  def getSourceDir(self):
   return self.srcEntry.get().strip()
@@ -797,11 +799,13 @@ class MediaImportFrame(UiFrame):
  def getDestDir(self):
   return self.destEntry.get().strip()
 
- def autoDetect(self):
+ def autoDetect(self, quiet=False):
   mounts = pmca_media.findSonyMounts()
   if mounts:
    self.setSourceDir(mounts[0])
    MediaScanTask(self).run()
+  elif not quiet:
+   print('\nNo mounted Sony SD card found. Connect the camera in Mass Storage mode or click Browse...')
 
  def browseSource(self):
   initial = self.getSourceDir() or '/media'
@@ -886,7 +890,7 @@ class MediaImportFrame(UiFrame):
    self._currentPhotoImage = None
    return
   try:
-   photo = tk.PhotoImage(data=pngData)
+   photo = tk.PhotoImage(master=self, data=base64.b64encode(pngData).decode('ascii'))
    self._currentPhotoImage = photo
    self.previewImageLabel.configure(image=photo, text='', width=210, height=145)
   except Exception:
