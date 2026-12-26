@@ -868,7 +868,7 @@ class MediaImportFrame(UiFrame):
 
   self.clearCacheBtn = Button(nrFrame, text='Clear cache', command=self.clearStagingCache)
   self.clearCacheBtn.pack(side=RIGHT)
-  ToolTip(self.clearCacheBtn, 'Delete cached local staging files from <Import to>/.pmca_cache to free up disk space.')
+  ToolTip(self.clearCacheBtn, 'Delete checked cached files (when viewing cache with clips checked), or clear all cached staging files from <Import to>/.pmca_cache.')
 
   self.loadCacheBtn = Button(nrFrame, text='Load cache', command=self.loadStagingCache)
   self.loadCacheBtn.pack(side=RIGHT, padx=(0, 4))
@@ -923,11 +923,22 @@ class MediaImportFrame(UiFrame):
    pmca_media.saveSettings({'import_dest': fn})
    self.updateCacheButton()
 
+ def _getCheckedCacheItems(self):
+  dest = self.getDestDir()
+  if not pmca_media.isCacheDir(dest, self.getSourceDir()):
+   return []
+  return self.getCheckedItems()
+
  def updateCacheButton(self):
-  count, totalBytes = pmca_media.getCacheStats(self.getDestDir())
+  dest = self.getDestDir()
+  count, totalBytes = pmca_media.getCacheStats(dest)
+  checkedCached = self._getCheckedCacheItems()
   if count > 0:
    self.loadCacheBtn.configure(state=NORMAL)
-   self.clearCacheBtn.configure(text='Clear cache (%s)' % pmca_media.formatSize(totalBytes), state=NORMAL)
+   if checkedCached:
+    self.clearCacheBtn.configure(text='Delete cached (%d)' % len(checkedCached), state=NORMAL)
+   else:
+    self.clearCacheBtn.configure(text='Clear cache (%s)' % pmca_media.formatSize(totalBytes), state=NORMAL)
   else:
    self.loadCacheBtn.configure(state=DISABLED)
    self.clearCacheBtn.configure(text='Clear cache', state=DISABLED)
@@ -943,9 +954,21 @@ class MediaImportFrame(UiFrame):
 
  def clearStagingCache(self):
   dest = self.getDestDir()
-  pmca_media.clearCache(dest)
-  print('\nCleared staging cache in %s' % pmca_media.getCacheDir(dest))
-  self.updateCacheButton()
+  checkedCached = self._getCheckedCacheItems()
+  if checkedCached:
+   removed = pmca_media.deleteCachedItems(dest, checkedCached)
+   print('\nDeleted %d cached file%s from %s' % (removed, '' if removed == 1 else 's', pmca_media.getCacheDir(dest)))
+   if pmca_media.getCacheStats(dest)[0] > 0:
+    MediaScanTask(self).run()
+   else:
+    self.setMediaItems([])
+    self.updateCacheButton()
+  else:
+   pmca_media.clearCache(dest)
+   print('\nCleared staging cache in %s' % pmca_media.getCacheDir(dest))
+   if pmca_media.isCacheDir(dest, self.getSourceDir()):
+    self.setMediaItems([])
+   self.updateCacheButton()
 
  def openDestFolder(self):
   dest = self.getDestDir()
@@ -1064,6 +1087,7 @@ class MediaImportFrame(UiFrame):
      pmca_media.formatSize(totalSize),
     )
    )
+  self.updateCacheButton()
 
  def setControlsState(self, state):
   for widget in [

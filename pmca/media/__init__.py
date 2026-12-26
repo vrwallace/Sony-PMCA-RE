@@ -389,6 +389,34 @@ def clearCache(destDir):
   shutil.rmtree(cacheDir, ignore_errors=True)
 
 
+def isCacheDir(destDir, path):
+ if not destDir or not path:
+  return False
+ try:
+  return os.path.realpath(path) == os.path.realpath(getCacheDir(destDir))
+ except OSError:
+  return False
+
+
+def deleteCachedItems(destDir, items):
+ """Delete only the specified items if (and only if) they reside inside destDir/.pmca_cache."""
+ deleted = 0
+ for item in items:
+  if _isInsideCache(destDir, item) and os.path.isfile(item.path):
+   try:
+    os.remove(item.path)
+    deleted += 1
+   except OSError:
+    pass
+ cacheDir = getCacheDir(destDir)
+ try:
+  if os.path.isdir(cacheDir) and not os.listdir(cacheDir):
+   os.rmdir(cacheDir)
+ except OSError:
+  pass
+ return deleted
+
+
 def _cachedVideoPath(destDir, item):
  stem, ext = os.path.splitext(item.name)
  safeStem = ''.join(c if c.isalnum() or c in '._-' else '_' for c in stem)
