@@ -779,12 +779,12 @@ class MediaImportFrame(UiFrame):
   self.mergeVar = BooleanVar(value=True)
   self.mergeCheck = Checkbutton(optFrame, text='Merge selected videos into one .mp4', variable=self.mergeVar)
   self.mergeCheck.pack(side=LEFT)
-  ToolTip(self.mergeCheck, 'When 2 or more videos are checked, join them in chronological order into one lossless-video .mp4 file (great for split Sony AVCHD .MTS recordings).')
+  ToolTip(self.mergeCheck, 'When 2 or more videos are checked, copy them to local disk first, then merge chronologically into one lossless-video .mp4 and clean up temporary files.')
 
   self.remuxVar = BooleanVar(value=True)
   self.remuxCheck = Checkbutton(optFrame, text='Convert .MTS to .mp4', variable=self.remuxVar)
   self.remuxCheck.pack(side=LEFT, padx=(10, 0))
-  ToolTip(self.remuxCheck, 'Wrap single AVCHD .MTS clips into standard .mp4 without re-encoding video so they play everywhere.')
+  ToolTip(self.remuxCheck, 'Copy single AVCHD .MTS clips to local disk first, then wrap into standard .mp4 without re-encoding video.')
 
   self.importBtn = Button(self, text='Import selected', command=MediaImportTask(self).run, padding=5)
   self.importBtn.pack(fill=X, pady=(5, 0))

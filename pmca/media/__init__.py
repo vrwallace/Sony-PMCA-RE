@@ -236,12 +236,21 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
    raise Exception('ffmpeg is required to merge videos, but was not found in PATH.')
   stamp = datetime.fromtimestamp(videos[0].mtime).strftime('%Y%m%d_%H%M%S')
   outPath = _uniquePath(destDir, 'Sony_%s_merged.mp4' % stamp)
-  log('Merging %d videos into %s...' % (len(videos), outPath))
-  with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False, encoding='utf-8') as tf:
-   listPath = tf.name
-   for v in videos:
-    tf.write("file '%s'\n" % _concatEscape(os.path.abspath(v.path)))
+  stagingDir = tempfile.mkdtemp(prefix='.pmca_staging_', dir=destDir)
   try:
+   stagedPaths = []
+   for idx, v in enumerate(videos, 1):
+    staged = os.path.join(stagingDir, '%04d_%s' % (idx, v.name))
+    log('Copying %s (%d/%d, %s) to local staging...' % (v.name, idx, len(videos), formatSize(v.size)))
+    shutil.copy2(v.path, staged)
+    stagedPaths.append(staged)
+
+   listPath = os.path.join(stagingDir, 'concat.txt')
+   with open(listPath, 'w', encoding='utf-8') as tf:
+    for sp in stagedPaths:
+     tf.write("file '%s'\n" % _concatEscape(os.path.abspath(sp)))
+
+   log('Merging %d local clips into %s...' % (len(stagedPaths), outPath))
    cmd = [
     ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
     '-f', 'concat', '-safe', '0', '-i', listPath,
@@ -256,10 +265,7 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
    ]
    _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
   finally:
-   try:
-    os.remove(listPath)
-   except OSError:
-    pass
+   shutil.rmtree(stagingDir, ignore_errors=True)
   try:
    os.utime(outPath, (videos[0].mtime, videos[0].mtime))
   except OSError:
@@ -273,18 +279,25 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
    stamp = datetime.fromtimestamp(v.mtime).strftime('%Y%m%d_%H%M%S')
    if remuxMts and ext in ('.mts', '.m2ts') and ffmpeg:
     outPath = _uniquePath(destDir, 'Sony_%s_%s.mp4' % (stamp, stem))
-    log('Importing & remuxing %s -> %s...' % (v.name, os.path.basename(outPath)))
-    cmd = [
-     ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-     '-i', v.path, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
-     outPath,
-    ]
-    fallback = [
-     ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-     '-i', v.path, '-c', 'copy', '-movflags', '+faststart',
-     outPath,
-    ]
-    _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
+    stagingDir = tempfile.mkdtemp(prefix='.pmca_staging_', dir=destDir)
+    try:
+     staged = os.path.join(stagingDir, v.name)
+     log('Copying %s (%s) to local staging...' % (v.name, formatSize(v.size)))
+     shutil.copy2(v.path, staged)
+     log('Remuxing local copy -> %s...' % os.path.basename(outPath))
+     cmd = [
+      ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', staged, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+      outPath,
+     ]
+     fallback = [
+      ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+      '-i', staged, '-c', 'copy', '-movflags', '+faststart',
+      outPath,
+     ]
+     _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
+    finally:
+     shutil.rmtree(stagingDir, ignore_errors=True)
     try:
      os.utime(outPath, (v.mtime, v.mtime))
     except OSError:
