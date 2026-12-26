@@ -718,6 +718,7 @@ class MediaImportFrame(UiFrame):
   self._thumbCache = {}
   self._currentPreviewPath = None
   self._currentPhotoImage = None
+  self._lastNormalSource = None
 
   # Source SD card / folder row
   srcFrame = Frame(self)
@@ -896,7 +897,10 @@ class MediaImportFrame(UiFrame):
  def setSourceDir(self, path):
   self.srcEntry.delete(0, END)
   self.srcEntry.insert(0, path)
+  if path and not pmca_media.isCacheDir(self.getDestDir(), path):
+   self._lastNormalSource = path
   self.updateEjectButton()
+  self.updateCacheButton()
 
  def updateEjectButton(self):
   src = self.getSourceDir()
@@ -939,20 +943,34 @@ class MediaImportFrame(UiFrame):
 
  def updateCacheButton(self):
   dest = self.getDestDir()
+  viewingCache = pmca_media.isCacheDir(dest, self.getSourceDir())
   count, totalBytes = pmca_media.getCacheStats(dest)
   checkedCached = self._getCheckedCacheItems()
+  if viewingCache:
+   self.loadCacheBtn.configure(text='Back to SD card', state=NORMAL)
+  elif count > 0:
+   self.loadCacheBtn.configure(text='Load cache', state=NORMAL)
+  else:
+   self.loadCacheBtn.configure(text='Load cache', state=DISABLED)
+
   if count > 0:
-   self.loadCacheBtn.configure(state=NORMAL)
    if checkedCached:
     self.clearCacheBtn.configure(text='Delete cached (%d)' % len(checkedCached), state=NORMAL)
    else:
     self.clearCacheBtn.configure(text='Clear cache (%s)' % pmca_media.formatSize(totalBytes), state=NORMAL)
   else:
-   self.loadCacheBtn.configure(state=DISABLED)
    self.clearCacheBtn.configure(text='Clear cache', state=DISABLED)
 
  def loadStagingCache(self):
-  cacheDir = pmca_media.getCacheDir(self.getDestDir())
+  dest = self.getDestDir()
+  if pmca_media.isCacheDir(dest, self.getSourceDir()):
+   if self._lastNormalSource and os.path.isdir(self._lastNormalSource):
+    self.setSourceDir(self._lastNormalSource)
+    MediaScanTask(self).run()
+   else:
+    self.autoDetect()
+   return
+  cacheDir = pmca_media.getCacheDir(dest)
   if not os.path.isdir(cacheDir):
    print('\nNo cached staging files found in %s' % cacheDir)
    self.updateCacheButton()
