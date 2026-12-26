@@ -20,7 +20,14 @@ The latest release binaries can be found in the [release section](https://github
 ### Linux
 The application uses Python 3 and should work fine on Linux using libusb drivers.
 
-On modern Linux distributions (Ubuntu/Debian with Python 3.12+), install dependencies inside a Python virtual environment (`.venv`) to keep them isolated from your system Python and avoid `externally-managed-environment` (PEP 668) errors:
+**Quick setup script (recommended):** installs any missing system tools (`python3-venv`, `python3-tk`, `libusb-1.0`, `ffmpeg`), sets up `.venv`, and optionally installs the Sony USB `udev` rule and Desktop shortcut:
+```bash
+git clone https://github.com/vrwallace/Sony-PMCA-RE.git
+cd Sony-PMCA-RE
+./install-linux.sh
+```
+
+Or install manually inside a Python virtual environment (`.venv`) to keep dependencies isolated from your system Python and avoid `externally-managed-environment` (PEP 668) errors:
 
 ```bash
 git clone https://github.com/vrwallace/Sony-PMCA-RE.git

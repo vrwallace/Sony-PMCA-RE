@@ -13,6 +13,7 @@ from pmca.platform.backend.senser import *
 from pmca.platform.backend.usb import *
 from pmca.platform.tweaks import *
 from pmca.ui import *
+from pmca.util import deps as pmca_deps
 
 if getattr(sys, 'frozen', False):
  from frozenversion import version
@@ -355,6 +356,8 @@ class MainUi(UiRoot):
   self.cameraMenu = Menu(menubar, tearoff=0)
   self.cameraMenu.add_command(label='Get camera info', command=InfoTask(self.infoFrame).run)
   self.cameraMenu.add_command(label='Exit updater / service mode', command=ExitModeTask(self.tweaksFrame).run)
+  self.cameraMenu.add_separator()
+  self.cameraMenu.add_command(label='Check / Install dependencies...', command=lambda: DependenciesDialog(self))
   self.cameraMenu.add_separator()
   self.cameraMenu.add_command(label='Quit', command=self.destroy)
   menubar.add_cascade(label='Camera', menu=self.cameraMenu)
@@ -936,6 +939,97 @@ class MediaImportFrame(UiFrame):
    self.mergeCheck, self.remuxCheck, self.importBtn,
   ]:
    widget.config(state=state)
+
+
+class DepInstallTask(BackgroundTask):
+ """Background task to run a dependency installation action from DependenciesDialog"""
+ def __init__(self, dialog, actionFunc):
+  super(DepInstallTask, self).__init__(dialog)
+  self.actionFunc = actionFunc
+
+ def doBefore(self):
+  self.ui.setBusy(True)
+
+ def do(self, arg):
+  try:
+   print('')
+   self.actionFunc(print)
+  except Exception as e:
+   print('Install failed: %s' % e)
+
+ def doAfter(self, result):
+  self.ui.setBusy(False)
+  self.ui.refreshStatus()
+
+
+class DependenciesDialog(UiDialog):
+ """Dialog showing required/optional tools with one-click Linux install options"""
+ def __init__(self, parent):
+  self._repoRoot = os.path.dirname(os.path.abspath(__file__))
+  self._statuses = []
+  UiDialog.__init__(self, parent, 'System Tools & Dependencies')
+
+ def body(self, top):
+  self.statusFrame = Labelframe(top, text='Detected tools', padding=8)
+  self.statusFrame.pack(fill=BOTH, expand=True)
+
+  btnFrame = Frame(top, padding=(0, 8, 0, 0))
+  btnFrame.pack(fill=X)
+
+  self.installToolsBtn = Button(btnFrame, text='Install missing tools (ffmpeg / libusb)', command=self.installMissingTools, padding=4)
+  self.installToolsBtn.pack(fill=X)
+  ToolTip(self.installToolsBtn, 'Install missing Linux system tools (ffmpeg, libusb-1.0) using your system package manager (prompts for administrator password).')
+
+  self.installUdevBtn = Button(btnFrame, text='Install Sony USB udev rule', command=self.installUdev, padding=4)
+  self.installUdevBtn.pack(fill=X, pady=(4, 0))
+  ToolTip(self.installUdevBtn, 'Install 99-sony-pmca.rules into /etc/udev/rules.d/ so Sony cameras work over USB without sudo.')
+
+  self.installDesktopBtn = Button(btnFrame, text='Create / Update Desktop shortcut', command=self.installDesktop, padding=4)
+  self.installDesktopBtn.pack(fill=X, pady=(4, 0))
+  ToolTip(self.installDesktopBtn, 'Create or update the Sony PMCA-RE launcher on your Desktop.')
+
+  bottomRow = Frame(top, padding=(0, 6, 0, 0))
+  bottomRow.pack(fill=X)
+  self.refreshBtn = Button(bottomRow, text='Re-check', command=self.refreshStatus)
+  self.refreshBtn.pack(side=LEFT)
+  self.closeBtn = Button(bottomRow, text='Close', command=self.cancel)
+  self.closeBtn.pack(side=RIGHT)
+
+  self.refreshStatus()
+
+ def refreshStatus(self):
+  for child in self.statusFrame.winfo_children():
+   child.destroy()
+  self._statuses = pmca_deps.checkDependencies()
+  for row, dep in enumerate(self._statuses):
+   badge = '[OK]' if dep.installed else '[Missing]'
+   color = '#1b7f2a' if dep.installed else '#b3261e'
+   tk.Label(self.statusFrame, text=badge, foreground=color, font=('TkDefaultFont', 9, 'bold')).grid(row=row, column=0, sticky=W, padx=(0, 8), pady=2)
+   Label(self.statusFrame, text=dep.name).grid(row=row, column=1, sticky=W, padx=(0, 10), pady=2)
+   Label(self.statusFrame, text=dep.detail).grid(row=row, column=2, sticky=W, pady=2)
+  self._updateButtons()
+
+ def _updateButtons(self):
+  missingSys = [d.id for d in self._statuses if d.id in ('ffmpeg', 'libusb') and not d.installed and d.fixable]
+  udevMissing = any(d.id == 'udev' and not d.installed and d.fixable for d in self._statuses)
+  self.installToolsBtn.config(state=NORMAL if missingSys else DISABLED)
+  self.installUdevBtn.config(state=NORMAL if udevMissing else DISABLED)
+  self.installDesktopBtn.config(state=NORMAL if sys.platform.startswith('linux') else DISABLED)
+
+ def setBusy(self, busy):
+  state = DISABLED if busy else NORMAL
+  for btn in [self.installToolsBtn, self.installUdevBtn, self.installDesktopBtn, self.refreshBtn, self.closeBtn]:
+   btn.config(state=state)
+
+ def installMissingTools(self):
+  missingSys = [d.id for d in self._statuses if d.id in ('ffmpeg', 'libusb') and not d.installed]
+  DepInstallTask(self, lambda log: pmca_deps.installSystemTools(missingSys, logCb=log)).run()
+
+ def installUdev(self):
+  DepInstallTask(self, lambda log: pmca_deps.installUdevRule(self._repoRoot, logCb=log)).run()
+
+ def installDesktop(self):
+  DepInstallTask(self, lambda log: pmca_deps.installDesktopShortcut(self._repoRoot, logCb=log)).run()
 
 
 def main():
