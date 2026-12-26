@@ -305,6 +305,7 @@ class MediaImportTask(BackgroundTask):
   remuxMts = self.ui.remuxVar.get()
   audioDenoise = self.ui.audioDenoiseVar.get()
   videoDenoise = self.ui.videoDenoiseVar.get()
+  keepCache = self.ui.keepCacheVar.get()
   openAfter = self.ui.openAfterVar.get()
   if not items:
    print('\nNo media files checked for import.')
@@ -315,12 +316,12 @@ class MediaImportTask(BackgroundTask):
   pmca_media.saveSettings({'import_dest': destDir})
   self.ui.setControlsState(DISABLED)
   self.ui.setProgress(0.0, 'Starting import...')
-  return items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, openAfter
+  return items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, keepCache, openAfter
 
  def do(self, args):
   if not args:
    return None
-  items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, openAfter = args
+  items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, keepCache, openAfter = args
   try:
    print('')
    def onStatus(pct, text):
@@ -332,6 +333,7 @@ class MediaImportTask(BackgroundTask):
     remuxMts=remuxMts,
     audioDenoise=audioDenoise,
     videoDenoise=videoDenoise,
+    keepCache=keepCache,
     progressCb=print,
     statusCb=onStatus,
    )
@@ -343,6 +345,7 @@ class MediaImportTask(BackgroundTask):
 
  def doAfter(self, result):
   self.ui.setControlsState(NORMAL)
+  self.ui.updateCacheButton()
   if result:
    destDir, outputs, openAfter = result
    if openAfter and outputs:
@@ -858,6 +861,15 @@ class MediaImportFrame(UiFrame):
   self.videoDenoiseCheck.pack(side=LEFT, padx=(10, 0))
   ToolTip(self.videoDenoiseCheck, 'Smooth high-ISO video grain using ffmpeg hqdn3d. Re-encodes video (uses NVIDIA GPU if available, otherwise libx264 CRF 18).')
 
+  self.keepCacheVar = BooleanVar(value=True)
+  self.keepCacheCheck = Checkbutton(nrFrame, text='Keep staging cache', variable=self.keepCacheVar)
+  self.keepCacheCheck.pack(side=LEFT, padx=(10, 0))
+  ToolTip(self.keepCacheCheck, 'Keep copied raw video files in <Import to>/.pmca_cache so re-running with different merge or noise-reduction options skips the slow USB copy.')
+
+  self.clearCacheBtn = Button(nrFrame, text='Clear cache', command=self.clearStagingCache)
+  self.clearCacheBtn.pack(side=RIGHT)
+  ToolTip(self.clearCacheBtn, 'Delete cached local staging files from <Import to>/.pmca_cache to free up disk space.')
+
   progFrame = Frame(self)
   progFrame.columnconfigure(0, weight=1)
   progFrame.pack(fill=X, pady=(5, 0))
@@ -868,8 +880,9 @@ class MediaImportFrame(UiFrame):
 
   self.importBtn = Button(self, text='Import selected', command=MediaImportTask(self).run, padding=5)
   self.importBtn.pack(fill=X, pady=(5, 0))
-  ToolTip(self.importBtn, 'Copy (and optionally merge/remux) all checked videos and photos to the destination folder.')
+  ToolTip(self.importBtn, 'Copy (or reuse cached local staging files) and merge/remux/denoise all checked videos and photos to the destination folder.')
 
+  self.updateCacheButton()
   self.run(lambda: self.autoDetect(quiet=True))
 
  def getSourceDir(self):
@@ -904,6 +917,20 @@ class MediaImportFrame(UiFrame):
    self.destEntry.delete(0, END)
    self.destEntry.insert(0, fn)
    pmca_media.saveSettings({'import_dest': fn})
+   self.updateCacheButton()
+
+ def updateCacheButton(self):
+  count, totalBytes = pmca_media.getCacheStats(self.getDestDir())
+  if count > 0:
+   self.clearCacheBtn.configure(text='Clear cache (%s)' % pmca_media.formatSize(totalBytes), state=NORMAL)
+  else:
+   self.clearCacheBtn.configure(text='Clear cache', state=DISABLED)
+
+ def clearStagingCache(self):
+  dest = self.getDestDir()
+  pmca_media.clearCache(dest)
+  print('\nCleared staging cache in %s' % pmca_media.getCacheDir(dest))
+  self.updateCacheButton()
 
  def openDestFolder(self):
   dest = self.getDestDir()
@@ -1029,9 +1056,13 @@ class MediaImportFrame(UiFrame):
    self.destBrowseBtn, self.openDestBtn,
    self.selAllBtn, self.selVidBtn, self.selPhotoBtn, self.selNoneBtn,
    self.mergeCheck, self.remuxCheck, self.openAfterCheck,
-   self.audioDenoiseCheck, self.videoDenoiseCheck, self.importBtn,
+   self.audioDenoiseCheck, self.videoDenoiseCheck, self.keepCacheCheck, self.importBtn,
   ]:
    widget.config(state=state)
+  if state == DISABLED:
+   self.clearCacheBtn.config(state=DISABLED)
+  else:
+   self.updateCacheButton()
 
 
 class DepInstallTask(BackgroundTask):

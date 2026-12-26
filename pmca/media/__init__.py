@@ -360,8 +360,74 @@ def safeEjectMount(mountPath, logCb=None):
   raise Exception('Safe eject is currently implemented for Linux and macOS.')
 
 
-def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=False, videoDenoise=False, progressCb=None, statusCb=None):
- """Import selected media items into destDir, staging videos locally before merge/remux/denoise."""
+def getCacheDir(destDir):
+ return os.path.join(destDir, '.pmca_cache')
+
+
+def getCacheStats(destDir):
+ """Return (fileCount, totalBytes) currently stored in destDir/.pmca_cache."""
+ cacheDir = getCacheDir(destDir)
+ if not destDir or not os.path.isdir(cacheDir):
+  return 0, 0
+ count = 0
+ total = 0
+ for fn in os.listdir(cacheDir):
+  full = os.path.join(cacheDir, fn)
+  if os.path.isfile(full) and not fn.endswith('.part') and fn != 'concat.txt':
+   try:
+    total += os.path.getsize(full)
+    count += 1
+   except OSError:
+    pass
+ return count, total
+
+
+def clearCache(destDir):
+ """Remove all cached local staging files from destDir/.pmca_cache."""
+ cacheDir = getCacheDir(destDir)
+ if destDir and os.path.isdir(cacheDir):
+  shutil.rmtree(cacheDir, ignore_errors=True)
+
+
+def _cachedVideoPath(destDir, item):
+ stem, ext = os.path.splitext(item.name)
+ safeStem = ''.join(c if c.isalnum() or c in '._-' else '_' for c in stem)
+ return os.path.join(getCacheDir(destDir), '%s_%d_%d%s' % (safeStem, item.size, int(item.mtime), ext))
+
+
+def _isCached(destDir, item):
+ path = _cachedVideoPath(destDir, item)
+ try:
+  return os.path.isfile(path) and os.path.getsize(path) == item.size
+ except OSError:
+  return False
+
+
+def _stageVideoLocally(item, destDir, baseBytes, totalCopyBytes, label, logCb, statusCb):
+ """Return (localPath, wasCreated, bytesCopied). Reuses verified local cache if already copied."""
+ cacheDir = getCacheDir(destDir)
+ os.makedirs(cacheDir, exist_ok=True)
+ cachedPath = _cachedVideoPath(destDir, item)
+ if _isCached(destDir, item):
+  logCb('Reusing cached local copy of %s (%s — skipped USB copy)' % (item.name, formatSize(item.size)))
+  return cachedPath, False, 0
+ partPath = cachedPath + '.part'
+ try:
+  logCb('%s (%s) to local staging...' % (label, formatSize(item.size)))
+  copied = _copyFileWithProgress(item.path, partPath, baseBytes, totalCopyBytes, label, statusCb=statusCb)
+  os.replace(partPath, cachedPath)
+  return cachedPath, True, copied
+ except Exception:
+  try:
+   if os.path.exists(partPath):
+    os.remove(partPath)
+  except OSError:
+   pass
+  raise
+
+
+def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=False, videoDenoise=False, keepCache=False, progressCb=None, statusCb=None):
+ """Import selected media items into destDir, staging videos locally (with optional reusable cache) before merge/remux/denoise."""
  if not items:
   return []
  if not destDir:
@@ -374,9 +440,19 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=F
 
  videos = sorted([it for it in items if it.category == 'video'], key=lambda it: (it.mtime, it.name))
  photos = sorted([it for it in items if it.category == 'photo'], key=lambda it: (it.mtime, it.name))
- totalCopyBytes = sum(it.size for it in videos) + sum(it.size for it in photos)
+
+ # Count only bytes that actually need copying (exclude already-cached videos)
+ uncachedVideoBytes = 0
+ for v in videos:
+  ext = os.path.splitext(v.name)[1].lower()
+  willStage = (mergeVideos and len(videos) >= 2) or (ffmpeg and ((remuxMts and ext in ('.mts', '.m2ts')) or audioDenoise or videoDenoise))
+  if willStage and _isCached(destDir, v):
+   continue
+  uncachedVideoBytes += v.size
+ totalCopyBytes = uncachedVideoBytes + sum(it.size for it in photos)
  doneBytes = 0
  outputs = []
+ createdCachePaths = []
  nrTag = '_denoised' if (audioDenoise or videoDenoise) else ''
  nrDesc = []
  if audioDenoise:
@@ -387,62 +463,64 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=F
 
  report(0.0, 'Starting import...')
 
- if videos and mergeVideos and len(videos) >= 2:
-  if not ffmpeg:
-   raise Exception('ffmpeg is required to merge videos, but was not found in PATH.')
-  stamp = datetime.fromtimestamp(videos[0].mtime).strftime('%Y%m%d_%H%M%S')
-  outPath = _uniquePath(destDir, 'Sony_%s_merged%s.mp4' % (stamp, nrTag))
-  stagingDir = tempfile.mkdtemp(prefix='.pmca_staging_', dir=destDir)
-  try:
+ try:
+  if videos and mergeVideos and len(videos) >= 2:
+   if not ffmpeg:
+    raise Exception('ffmpeg is required to merge videos, but was not found in PATH.')
+   stamp = datetime.fromtimestamp(videos[0].mtime).strftime('%Y%m%d_%H%M%S')
+   outPath = _uniquePath(destDir, 'Sony_%s_merged%s.mp4' % (stamp, nrTag))
    stagedPaths = []
    for idx, v in enumerate(videos, 1):
-    staged = os.path.join(stagingDir, '%04d_%s' % (idx, v.name))
     label = 'Copying %s (%d/%d)' % (v.name, idx, len(videos))
-    log('%s (%s) to local staging...' % (label, formatSize(v.size)))
-    doneBytes += _copyFileWithProgress(v.path, staged, doneBytes, totalCopyBytes, label, statusCb=report)
+    staged, created, copied = _stageVideoLocally(v, destDir, doneBytes, totalCopyBytes, label, log, report)
+    doneBytes += copied
+    if created:
+     createdCachePaths.append(staged)
     stagedPaths.append(staged)
 
-   listPath = os.path.join(stagingDir, 'concat.txt')
+   listPath = os.path.join(getCacheDir(destDir), 'concat.txt')
    with open(listPath, 'w', encoding='utf-8') as tf:
     for sp in stagedPaths:
      tf.write("file '%s'\n" % _concatEscape(os.path.abspath(sp)))
-
-   totalDur = sum(_probeDuration(sp) for sp in stagedPaths) if (videoDenoise or audioDenoise) else 0.0
-   procLabel = 'Merging %d clips%s' % (len(stagedPaths), nrNote)
-   log('%s into %s...' % (procLabel, outPath))
-   report(0.0 if videoDenoise else 99.0, procLabel + '...')
-   _runFfmpegPipeline(
-    ffmpeg,
-    ['-f', 'concat', '-safe', '0', '-i', listPath],
-    outPath,
-    audioDenoise=audioDenoise,
-    videoDenoise=videoDenoise,
-    totalDuration=totalDur,
-    label=procLabel,
-    statusCb=report if (videoDenoise or audioDenoise) else None,
-   )
-  finally:
-   shutil.rmtree(stagingDir, ignore_errors=True)
-  try:
-   os.utime(outPath, (videos[0].mtime, videos[0].mtime))
-  except OSError:
-   pass
-  outputs.append(outPath)
-  log('Merged video saved: %s (%s)' % (outPath, formatSize(os.path.getsize(outPath))))
- else:
-  for idx, v in enumerate(videos, 1):
-   ext = os.path.splitext(v.name)[1].lower()
-   stem = os.path.splitext(v.name)[0]
-   stamp = datetime.fromtimestamp(v.mtime).strftime('%Y%m%d_%H%M%S')
-   label = 'Copying %s (%d/%d)' % (v.name, idx, len(videos))
-   needsFfmpeg = ((remuxMts and ext in ('.mts', '.m2ts')) or audioDenoise or videoDenoise)
-   if needsFfmpeg and ffmpeg:
-    outPath = _uniquePath(destDir, 'Sony_%s_%s%s.mp4' % (stamp, stem, nrTag))
-    stagingDir = tempfile.mkdtemp(prefix='.pmca_staging_', dir=destDir)
+   try:
+    totalDur = sum(_probeDuration(sp) for sp in stagedPaths) if (videoDenoise or audioDenoise) else 0.0
+    procLabel = 'Merging %d clips%s' % (len(stagedPaths), nrNote)
+    log('%s into %s...' % (procLabel, outPath))
+    report(0.0 if videoDenoise else 99.0, procLabel + '...')
+    _runFfmpegPipeline(
+     ffmpeg,
+     ['-f', 'concat', '-safe', '0', '-i', listPath],
+     outPath,
+     audioDenoise=audioDenoise,
+     videoDenoise=videoDenoise,
+     totalDuration=totalDur,
+     label=procLabel,
+     statusCb=report if (videoDenoise or audioDenoise) else None,
+    )
+   finally:
     try:
-     staged = os.path.join(stagingDir, v.name)
-     log('%s (%s) to local staging...' % (label, formatSize(v.size)))
-     doneBytes += _copyFileWithProgress(v.path, staged, doneBytes, totalCopyBytes, label, statusCb=report)
+     os.remove(listPath)
+    except OSError:
+     pass
+   try:
+    os.utime(outPath, (videos[0].mtime, videos[0].mtime))
+   except OSError:
+    pass
+   outputs.append(outPath)
+   log('Merged video saved: %s (%s)' % (outPath, formatSize(os.path.getsize(outPath))))
+  else:
+   for idx, v in enumerate(videos, 1):
+    ext = os.path.splitext(v.name)[1].lower()
+    stem = os.path.splitext(v.name)[0]
+    stamp = datetime.fromtimestamp(v.mtime).strftime('%Y%m%d_%H%M%S')
+    label = 'Copying %s (%d/%d)' % (v.name, idx, len(videos))
+    needsFfmpeg = ((remuxMts and ext in ('.mts', '.m2ts')) or audioDenoise or videoDenoise)
+    if needsFfmpeg and ffmpeg:
+     outPath = _uniquePath(destDir, 'Sony_%s_%s%s.mp4' % (stamp, stem, nrTag))
+     staged, created, copied = _stageVideoLocally(v, destDir, doneBytes, totalCopyBytes, label, log, report)
+     doneBytes += copied
+     if created:
+      createdCachePaths.append(staged)
      totalDur = _probeDuration(staged) if (videoDenoise or audioDenoise) else 0.0
      procLabel = ('Processing %s%s' % (v.name, nrNote)) if nrNote else ('Remuxing %s to .mp4' % v.name)
      log('%s -> %s...' % (procLabel, os.path.basename(outPath)))
@@ -457,26 +535,38 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=F
       label=procLabel,
       statusCb=report if (videoDenoise or audioDenoise) else None,
      )
-    finally:
-     shutil.rmtree(stagingDir, ignore_errors=True)
+     try:
+      os.utime(outPath, (v.mtime, v.mtime))
+     except OSError:
+      pass
+    else:
+     if needsFfmpeg and not ffmpeg:
+      log('Warning: ffmpeg not found; copying %s without remux/denoise.' % v.name)
+     outPath = _uniquePath(destDir, v.name)
+     log('Copying %s -> %s...' % (v.name, os.path.basename(outPath)))
+     doneBytes += _copyFileWithProgress(v.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
+    outputs.append(outPath)
+
+  for idx, p in enumerate(photos, 1):
+   outPath = _uniquePath(destDir, p.name)
+   label = 'Copying %s (%d/%d)' % (p.name, idx, len(photos))
+   log('Copying %s -> %s...' % (p.name, os.path.basename(outPath)))
+   doneBytes += _copyFileWithProgress(p.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
+   outputs.append(outPath)
+ finally:
+  if not keepCache:
+   for p in createdCachePaths:
     try:
-     os.utime(outPath, (v.mtime, v.mtime))
+     if os.path.isfile(p):
+      os.remove(p)
     except OSError:
      pass
-   else:
-    if needsFfmpeg and not ffmpeg:
-     log('Warning: ffmpeg not found; copying %s without remux/denoise.' % v.name)
-    outPath = _uniquePath(destDir, v.name)
-    log('Copying %s -> %s...' % (v.name, os.path.basename(outPath)))
-    doneBytes += _copyFileWithProgress(v.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
-   outputs.append(outPath)
-
- for idx, p in enumerate(photos, 1):
-  outPath = _uniquePath(destDir, p.name)
-  label = 'Copying %s (%d/%d)' % (p.name, idx, len(photos))
-  log('Copying %s -> %s...' % (p.name, os.path.basename(outPath)))
-  doneBytes += _copyFileWithProgress(p.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
-  outputs.append(outPath)
+   cacheDir = getCacheDir(destDir)
+   try:
+    if os.path.isdir(cacheDir) and not os.listdir(cacheDir):
+     os.rmdir(cacheDir)
+   except OSError:
+    pass
 
  report(100.0, 'Done (%d file%s imported)' % (len(outputs), '' if len(outputs) == 1 else 's'))
  log('Import complete (%d output file%s in %s)' % (len(outputs), '' if len(outputs) == 1 else 's', destDir))
