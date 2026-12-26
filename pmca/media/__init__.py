@@ -395,7 +395,16 @@ def _cachedVideoPath(destDir, item):
  return os.path.join(getCacheDir(destDir), '%s_%d_%d%s' % (safeStem, item.size, int(item.mtime), ext))
 
 
+def _isInsideCache(destDir, item):
+ try:
+  return os.path.realpath(os.path.dirname(item.path)) == os.path.realpath(getCacheDir(destDir))
+ except OSError:
+  return False
+
+
 def _isCached(destDir, item):
+ if _isInsideCache(destDir, item):
+  return os.path.isfile(item.path)
  path = _cachedVideoPath(destDir, item)
  try:
   return os.path.isfile(path) and os.path.getsize(path) == item.size
@@ -407,6 +416,9 @@ def _stageVideoLocally(item, destDir, baseBytes, totalCopyBytes, label, logCb, s
  """Return (localPath, wasCreated, bytesCopied). Reuses verified local cache if already copied."""
  cacheDir = getCacheDir(destDir)
  os.makedirs(cacheDir, exist_ok=True)
+ if _isInsideCache(destDir, item) and os.path.isfile(item.path):
+  logCb('Using cached local file %s (%s)' % (item.name, formatSize(item.size)))
+  return item.path, False, 0
  cachedPath = _cachedVideoPath(destDir, item)
  if _isCached(destDir, item):
   logCb('Reusing cached local copy of %s (%s — skipped USB copy)' % (item.name, formatSize(item.size)))

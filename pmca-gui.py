@@ -870,6 +870,10 @@ class MediaImportFrame(UiFrame):
   self.clearCacheBtn.pack(side=RIGHT)
   ToolTip(self.clearCacheBtn, 'Delete cached local staging files from <Import to>/.pmca_cache to free up disk space.')
 
+  self.loadCacheBtn = Button(nrFrame, text='Load cache', command=self.loadStagingCache)
+  self.loadCacheBtn.pack(side=RIGHT, padx=(0, 4))
+  ToolTip(self.loadCacheBtn, 'Load previously cached staging videos from <Import to>/.pmca_cache so you can re-merge or re-render with noise reduction even after unplugging the camera.')
+
   progFrame = Frame(self)
   progFrame.columnconfigure(0, weight=1)
   progFrame.pack(fill=X, pady=(5, 0))
@@ -922,9 +926,20 @@ class MediaImportFrame(UiFrame):
  def updateCacheButton(self):
   count, totalBytes = pmca_media.getCacheStats(self.getDestDir())
   if count > 0:
+   self.loadCacheBtn.configure(state=NORMAL)
    self.clearCacheBtn.configure(text='Clear cache (%s)' % pmca_media.formatSize(totalBytes), state=NORMAL)
   else:
+   self.loadCacheBtn.configure(state=DISABLED)
    self.clearCacheBtn.configure(text='Clear cache', state=DISABLED)
+
+ def loadStagingCache(self):
+  cacheDir = pmca_media.getCacheDir(self.getDestDir())
+  if not os.path.isdir(cacheDir):
+   print('\nNo cached staging files found in %s' % cacheDir)
+   self.updateCacheButton()
+   return
+  self.setSourceDir(cacheDir)
+  MediaScanTask(self).run()
 
  def clearStagingCache(self):
   dest = self.getDestDir()
@@ -1060,6 +1075,7 @@ class MediaImportFrame(UiFrame):
   ]:
    widget.config(state=state)
   if state == DISABLED:
+   self.loadCacheBtn.config(state=DISABLED)
    self.clearCacheBtn.config(state=DISABLED)
   else:
    self.updateCacheButton()
