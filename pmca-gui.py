@@ -297,12 +297,14 @@ class MediaThumbnailTask(BackgroundTask):
 
 
 class MediaImportTask(BackgroundTask):
- """Task to import (and optionally merge/remux) selected media files"""
+ """Task to import (and optionally merge/remux/denoise) selected media files"""
  def doBefore(self):
   items = self.ui.getCheckedItems()
   destDir = self.ui.getDestDir()
   mergeVideos = self.ui.mergeVar.get()
   remuxMts = self.ui.remuxVar.get()
+  audioDenoise = self.ui.audioDenoiseVar.get()
+  videoDenoise = self.ui.videoDenoiseVar.get()
   openAfter = self.ui.openAfterVar.get()
   if not items:
    print('\nNo media files checked for import.')
@@ -313,12 +315,12 @@ class MediaImportTask(BackgroundTask):
   pmca_media.saveSettings({'import_dest': destDir})
   self.ui.setControlsState(DISABLED)
   self.ui.setProgress(0.0, 'Starting import...')
-  return items, destDir, mergeVideos, remuxMts, openAfter
+  return items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, openAfter
 
  def do(self, args):
   if not args:
    return None
-  items, destDir, mergeVideos, remuxMts, openAfter = args
+  items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, openAfter = args
   try:
    print('')
    def onStatus(pct, text):
@@ -328,6 +330,8 @@ class MediaImportTask(BackgroundTask):
     destDir,
     mergeVideos=mergeVideos,
     remuxMts=remuxMts,
+    audioDenoise=audioDenoise,
+    videoDenoise=videoDenoise,
     progressCb=print,
     statusCb=onStatus,
    )
@@ -841,6 +845,19 @@ class MediaImportFrame(UiFrame):
   self.openAfterCheck.pack(side=RIGHT)
   ToolTip(self.openAfterCheck, 'Automatically open the destination folder in your file manager when import finishes.')
 
+  nrFrame = Frame(self)
+  nrFrame.pack(fill=X, pady=(3, 0))
+
+  self.audioDenoiseVar = BooleanVar(value=False)
+  self.audioDenoiseCheck = Checkbutton(nrFrame, text='Audio noise reduction', variable=self.audioDenoiseVar)
+  self.audioDenoiseCheck.pack(side=LEFT)
+  ToolTip(self.audioDenoiseCheck, 'Reduce mic hiss, room hum, and low-end rumble using ffmpeg (highpass + afftdn). Fast and keeps video lossless.')
+
+  self.videoDenoiseVar = BooleanVar(value=False)
+  self.videoDenoiseCheck = Checkbutton(nrFrame, text='Video noise reduction (slower)', variable=self.videoDenoiseVar)
+  self.videoDenoiseCheck.pack(side=LEFT, padx=(10, 0))
+  ToolTip(self.videoDenoiseCheck, 'Smooth high-ISO video grain using ffmpeg hqdn3d. Re-encodes video (uses NVIDIA GPU if available, otherwise libx264 CRF 18).')
+
   progFrame = Frame(self)
   progFrame.columnconfigure(0, weight=1)
   progFrame.pack(fill=X, pady=(5, 0))
@@ -1011,7 +1028,8 @@ class MediaImportFrame(UiFrame):
    self.detectBtn, self.srcBrowseBtn, self.scanBtn, self.ejectBtn,
    self.destBrowseBtn, self.openDestBtn,
    self.selAllBtn, self.selVidBtn, self.selPhotoBtn, self.selNoneBtn,
-   self.mergeCheck, self.remuxCheck, self.openAfterCheck, self.importBtn,
+   self.mergeCheck, self.remuxCheck, self.openAfterCheck,
+   self.audioDenoiseCheck, self.videoDenoiseCheck, self.importBtn,
   ]:
    widget.config(state=state)
 

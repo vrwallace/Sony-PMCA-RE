@@ -201,16 +201,82 @@ def _uniquePath(destDir, filename):
  return candidate
 
 
-def _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=None):
- res = subprocess.run(cmd, capture_output=True, text=True)
- if res.returncode == 0 and os.path.isfile(outPath):
-  return
- if fallbackCmd:
-  res2 = subprocess.run(fallbackCmd, capture_output=True, text=True)
-  if res2.returncode == 0 and os.path.isfile(outPath):
+def _probeDuration(path):
+ ffprobe = shutil.which('ffprobe')
+ if not ffprobe or not os.path.isfile(path):
+  return 0.0
+ try:
+  res = subprocess.run(
+   [ffprobe, '-v', 'error', '-show_entries', 'format=duration', '-of', 'default=noprint_wrappers=1:nokey=1', path],
+   capture_output=True, text=True, timeout=10,
+  )
+  if res.returncode == 0 and res.stdout.strip():
+   return max(0.0, float(res.stdout.strip()))
+ except Exception:
+  pass
+ return 0.0
+
+
+def _buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=False, useNvenc=False, copyAll=False):
+ cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y'] + inputArgs
+ if copyAll:
+  return cmd + ['-c', 'copy', '-movflags', '+faststart', outPath]
+ if videoDenoise:
+  cmd += ['-vf', 'hqdn3d=3:2:4:3']
+  if useNvenc:
+   cmd += ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '20', '-pix_fmt', 'yuv420p']
+  else:
+   cmd += ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p']
+ else:
+  cmd += ['-c:v', 'copy']
+ if audioDenoise:
+  cmd += ['-af', 'highpass=f=80,afftdn=nf=-25']
+ cmd += ['-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart', outPath]
+ return cmd
+
+
+def _runFfmpegOne(cmd, outPath, totalDuration=0.0, label='', statusCb=None):
+ runCmd = cmd[:4] + ['-progress', 'pipe:1', '-nostats'] + cmd[4:]
+ proc = subprocess.Popen(runCmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+ lastEmit = 0.0
+ if proc.stdout:
+  for line in proc.stdout:
+   line = line.strip()
+   if statusCb and totalDuration > 0.0 and line.startswith('out_time_us='):
+    try:
+     us = int(line.split('=', 1)[1])
+     now = time.monotonic()
+     if now - lastEmit >= 0.2:
+      pct = min(99.5, max(0.0, (us / 1000000.0) * 100.0 / totalDuration))
+      statusCb(pct, '%s (%.1f%%)' % (label, pct))
+      lastEmit = now
+    except ValueError:
+     pass
+ stderrText = proc.stderr.read().strip() if proc.stderr else ''
+ rc = proc.wait()
+ if rc == 0 and os.path.isfile(outPath):
+  return None
+ return stderrText or ('ffmpeg exited with code %d' % rc)
+
+
+def _runFfmpegPipeline(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=False, totalDuration=0.0, label='Processing', statusCb=None):
+ attempts = []
+ if videoDenoise and os.path.exists('/dev/nvidia0'):
+  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=audioDenoise, videoDenoise=True, useNvenc=True))
+ attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=audioDenoise, videoDenoise=videoDenoise, useNvenc=False))
+ if audioDenoise:
+  # Fallback if source clip has no audio stream
+  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=videoDenoise, useNvenc=False))
+ if not videoDenoise and not audioDenoise:
+  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, copyAll=True))
+
+ lastErr = ''
+ for cmd in attempts:
+  err = _runFfmpegOne(cmd, outPath, totalDuration=totalDuration, label=label, statusCb=statusCb)
+  if err is None:
    return
-  raise Exception('ffmpeg failed: %s' % (res2.stderr.strip() or res.stderr.strip()))
- raise Exception('ffmpeg failed: %s' % res.stderr.strip())
+  lastErr = err
+ raise Exception('ffmpeg failed: %s' % lastErr)
 
 
 def _concatEscape(path):
@@ -220,6 +286,7 @@ def _concatEscape(path):
 def _copyFileWithProgress(src, dst, baseBytes, totalBytes, label, statusCb=None):
  """Copy a file in 4 MB chunks while reporting byte progress and speed."""
  chunkSize = 4 * 1024 * 1024
+ fileSize = os.path.getsize(src)
  copied = 0
  startTime = time.monotonic()
  lastEmit = 0.0
@@ -231,7 +298,7 @@ def _copyFileWithProgress(src, dst, baseBytes, totalBytes, label, statusCb=None)
    fdst.write(buf)
    copied += len(buf)
    now = time.monotonic()
-   if statusCb and (now - lastEmit >= 0.15 or copied == os.path.getsize(src)):
+   if statusCb and (now - lastEmit >= 0.15 or copied == fileSize):
     elapsed = max(now - startTime, 0.001)
     mbps = (copied / (1024.0 * 1024.0)) / elapsed
     pct = min(100.0, ((baseBytes + copied) * 100.0 / totalBytes)) if totalBytes > 0 else 100.0
@@ -293,8 +360,8 @@ def safeEjectMount(mountPath, logCb=None):
   raise Exception('Safe eject is currently implemented for Linux and macOS.')
 
 
-def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=None, statusCb=None):
- """Import selected media items into destDir, staging videos locally before merge/remux."""
+def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=False, videoDenoise=False, progressCb=None, statusCb=None):
+ """Import selected media items into destDir, staging videos locally before merge/remux/denoise."""
  if not items:
   return []
  if not destDir:
@@ -310,6 +377,13 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
  totalCopyBytes = sum(it.size for it in videos) + sum(it.size for it in photos)
  doneBytes = 0
  outputs = []
+ nrTag = '_denoised' if (audioDenoise or videoDenoise) else ''
+ nrDesc = []
+ if audioDenoise:
+  nrDesc.append('audio NR')
+ if videoDenoise:
+  nrDesc.append('video NR')
+ nrNote = (' with ' + ' + '.join(nrDesc)) if nrDesc else ''
 
  report(0.0, 'Starting import...')
 
@@ -317,7 +391,7 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
   if not ffmpeg:
    raise Exception('ffmpeg is required to merge videos, but was not found in PATH.')
   stamp = datetime.fromtimestamp(videos[0].mtime).strftime('%Y%m%d_%H%M%S')
-  outPath = _uniquePath(destDir, 'Sony_%s_merged.mp4' % stamp)
+  outPath = _uniquePath(destDir, 'Sony_%s_merged%s.mp4' % (stamp, nrTag))
   stagingDir = tempfile.mkdtemp(prefix='.pmca_staging_', dir=destDir)
   try:
    stagedPaths = []
@@ -333,21 +407,20 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
     for sp in stagedPaths:
      tf.write("file '%s'\n" % _concatEscape(os.path.abspath(sp)))
 
-   log('Merging %d local clips into %s...' % (len(stagedPaths), outPath))
-   report(99.0 if photos == [] else (doneBytes * 100.0 / max(totalCopyBytes, 1)), 'Merging %d local clips with ffmpeg...' % len(stagedPaths))
-   cmd = [
-    ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'concat', '-safe', '0', '-i', listPath,
-    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+   totalDur = sum(_probeDuration(sp) for sp in stagedPaths) if (videoDenoise or audioDenoise) else 0.0
+   procLabel = 'Merging %d clips%s' % (len(stagedPaths), nrNote)
+   log('%s into %s...' % (procLabel, outPath))
+   report(0.0 if videoDenoise else 99.0, procLabel + '...')
+   _runFfmpegPipeline(
+    ffmpeg,
+    ['-f', 'concat', '-safe', '0', '-i', listPath],
     outPath,
-   ]
-   fallback = [
-    ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-    '-f', 'concat', '-safe', '0', '-i', listPath,
-    '-c', 'copy', '-movflags', '+faststart',
-    outPath,
-   ]
-   _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
+    audioDenoise=audioDenoise,
+    videoDenoise=videoDenoise,
+    totalDuration=totalDur,
+    label=procLabel,
+    statusCb=report if (videoDenoise or audioDenoise) else None,
+   )
   finally:
    shutil.rmtree(stagingDir, ignore_errors=True)
   try:
@@ -362,26 +435,28 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
    stem = os.path.splitext(v.name)[0]
    stamp = datetime.fromtimestamp(v.mtime).strftime('%Y%m%d_%H%M%S')
    label = 'Copying %s (%d/%d)' % (v.name, idx, len(videos))
-   if remuxMts and ext in ('.mts', '.m2ts') and ffmpeg:
-    outPath = _uniquePath(destDir, 'Sony_%s_%s.mp4' % (stamp, stem))
+   needsFfmpeg = ((remuxMts and ext in ('.mts', '.m2ts')) or audioDenoise or videoDenoise)
+   if needsFfmpeg and ffmpeg:
+    outPath = _uniquePath(destDir, 'Sony_%s_%s%s.mp4' % (stamp, stem, nrTag))
     stagingDir = tempfile.mkdtemp(prefix='.pmca_staging_', dir=destDir)
     try:
      staged = os.path.join(stagingDir, v.name)
      log('%s (%s) to local staging...' % (label, formatSize(v.size)))
      doneBytes += _copyFileWithProgress(v.path, staged, doneBytes, totalCopyBytes, label, statusCb=report)
-     log('Remuxing local copy -> %s...' % os.path.basename(outPath))
-     report(min(99.0, doneBytes * 100.0 / max(totalCopyBytes, 1)), 'Remuxing %s to .mp4...' % v.name)
-     cmd = [
-      ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-      '-i', staged, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+     totalDur = _probeDuration(staged) if (videoDenoise or audioDenoise) else 0.0
+     procLabel = ('Processing %s%s' % (v.name, nrNote)) if nrNote else ('Remuxing %s to .mp4' % v.name)
+     log('%s -> %s...' % (procLabel, os.path.basename(outPath)))
+     report(0.0 if videoDenoise else min(99.0, doneBytes * 100.0 / max(totalCopyBytes, 1)), procLabel + '...')
+     _runFfmpegPipeline(
+      ffmpeg,
+      ['-i', staged],
       outPath,
-     ]
-     fallback = [
-      ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
-      '-i', staged, '-c', 'copy', '-movflags', '+faststart',
-      outPath,
-     ]
-     _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
+      audioDenoise=audioDenoise,
+      videoDenoise=videoDenoise,
+      totalDuration=totalDur,
+      label=procLabel,
+      statusCb=report if (videoDenoise or audioDenoise) else None,
+     )
     finally:
      shutil.rmtree(stagingDir, ignore_errors=True)
     try:
@@ -389,6 +464,8 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=Non
     except OSError:
      pass
    else:
+    if needsFfmpeg and not ffmpeg:
+     log('Warning: ffmpeg not found; copying %s without remux/denoise.' % v.name)
     outPath = _uniquePath(destDir, v.name)
     log('Copying %s -> %s...' % (v.name, os.path.basename(outPath)))
     doneBytes += _copyFileWithProgress(v.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
