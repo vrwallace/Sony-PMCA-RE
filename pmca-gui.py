@@ -6,6 +6,7 @@ import webbrowser
 
 import config
 from pmca.commands.usb import *
+from pmca import media as pmca_media
 from pmca.platform.backend.senser import *
 from pmca.platform.backend.usb import *
 from pmca.platform.tweaks import *
@@ -48,26 +49,41 @@ class AppLoadTask(BackgroundTask):
   self.ui.appLoadButton.config(state=NORMAL)
 
 
-class InfoTask(BackgroundTask):
+class UsbBackgroundTask(BackgroundTask):
+ """Base class for tasks that access the camera over USB (prevents concurrent USB claims)"""
+ def doBefore(self):
+  root = self.ui.master
+  if hasattr(root, 'setUsbBusy'):
+   root.setUsbBusy(True)
+
+ def doAfter(self, result):
+  root = self.ui.master
+  if hasattr(root, 'setUsbBusy'):
+   root.setUsbBusy(False)
+
+
+class InfoTask(UsbBackgroundTask):
  """Task to run infoCommand()"""
  def doBefore(self):
-  self.ui.infoButton.config(state=DISABLED)
+  super(InfoTask, self).doBefore()
 
  def do(self, arg):
   try:
    print('')
-   infoCommand()
+   return infoCommand()
   except Exception:
    traceback.print_exc()
 
  def doAfter(self, result):
-  self.ui.infoButton.config(state=NORMAL)
+  super(InfoTask, self).doAfter(result)
+  if result and hasattr(self.ui.master, 'onModelDetected'):
+   self.ui.master.onModelDetected(result)
 
 
-class InstallTask(BackgroundTask):
+class InstallTask(UsbBackgroundTask):
  """Task to run installCommand()"""
  def doBefore(self):
-  self.ui.installButton.config(state=DISABLED)
+  super(InstallTask, self).doBefore()
   return self.ui.getMode(), self.ui.getSelectedApk(), self.ui.getSelectedApp()
 
  def do(self, args):
@@ -85,13 +101,13 @@ class InstallTask(BackgroundTask):
    traceback.print_exc()
 
  def doAfter(self, result):
-  self.ui.installButton.config(state=NORMAL)
+  super(InstallTask, self).doAfter(result)
 
 
-class FirmwareUpdateTask(BackgroundTask):
+class FirmwareUpdateTask(UsbBackgroundTask):
  """Task to run firmwareUpdateCommand()"""
  def doBefore(self):
-  self.ui.fwUpdateButton.config(state=DISABLED)
+  super(FirmwareUpdateTask, self).doBefore()
   return self.ui.getSelectedDat(), self.ui.isLensUpdate()
 
  def do(self, args):
@@ -105,12 +121,12 @@ class FirmwareUpdateTask(BackgroundTask):
    traceback.print_exc()
 
  def doAfter(self, result):
-  self.ui.fwUpdateButton.config(state=NORMAL)
+  super(FirmwareUpdateTask, self).doAfter(result)
 
 
-class StartPlatformShellTask(BackgroundTask):
+class StartPlatformShellTask(UsbBackgroundTask):
  def doBefore(self):
-  self.ui.setButtonsState(DISABLED)
+  super(StartPlatformShellTask, self).doBefore()
 
  def do(self, arg):
   try:
@@ -138,13 +154,27 @@ class StartPlatformShellTask(BackgroundTask):
    backend.stop()
 
  def doAfter(self, result):
-  self.ui.setButtonsState(NORMAL)
+  super(StartPlatformShellTask, self).doAfter(result)
 
 
 class StartUpdaterShellTask(StartPlatformShellTask):
  """Task to run updaterShellCommand() and open TweakDialog"""
- def start(self):
-  updaterShellCommand(complete=lambda dev: self.launchShell(UsbPlatformBackend(dev)))
+ def doBefore(self):
+  super(StartUpdaterShellTask, self).doBefore()
+  return self.ui.getSelectedModel()
+
+ def do(self, model):
+  try:
+   print('')
+   updaterShellCommand(model=model, complete=lambda dev: self.launchShell(UsbPlatformBackend(dev)))
+  except Exception:
+   traceback.print_exc()
+
+ def doAfter(self, result):
+  super(StartUpdaterShellTask, self).doAfter(result)
+  detected = getLastDetectedModel()
+  if detected and hasattr(self.ui.master, 'onModelDetected'):
+   self.ui.master.onModelDetected(detected)
 
 
 class StartSenserShellTask(StartPlatformShellTask):
@@ -164,7 +194,7 @@ class DumpBackupTask(StartPlatformShellTask):
   )
   if not outFile:
    return None
-  self.ui.setButtonsState(DISABLED)
+  super(DumpBackupTask, self).doBefore()
   return outFile
 
  def do(self, outFile):
@@ -188,6 +218,20 @@ class DumpBackupTask(StartPlatformShellTask):
    traceback.print_exc()
 
 
+class ExitModeTask(StartPlatformShellTask):
+ """Task to run exitModeCommand()"""
+ def doBefore(self):
+  super(ExitModeTask, self).doBefore()
+  return self.ui.getSelectedModel()
+
+ def do(self, model):
+  try:
+   print('')
+   exitModeCommand(model=model)
+  except Exception:
+   traceback.print_exc()
+
+
 class TweakApplyTask(BackgroundTask):
  """Task to run TweakInterface.apply()"""
  def doBefore(self):
@@ -205,22 +249,119 @@ class TweakApplyTask(BackgroundTask):
   self.ui.cancel()
 
 
+class MediaScanTask(BackgroundTask):
+ """Task to scan a mounted Sony SD card or folder for videos and photos"""
+ def doBefore(self):
+  self.ui.setControlsState(DISABLED)
+  return self.ui.getSourceDir()
+
+ def do(self, srcDir):
+  try:
+   if not srcDir:
+    mounts = pmca_media.findSonyMounts()
+    if mounts:
+     srcDir = mounts[0]
+    else:
+     return srcDir, []
+   items = pmca_media.scanMedia(srcDir)
+   return srcDir, items
+  except Exception:
+   traceback.print_exc()
+   return srcDir, []
+
+ def doAfter(self, result):
+  srcDir, items = result
+  if srcDir:
+   self.ui.setSourceDir(srcDir)
+  self.ui.setMediaItems(items)
+  self.ui.setControlsState(NORMAL)
+
+
+class MediaThumbnailTask(BackgroundTask):
+ """Task to extract a PNG thumbnail for a selected video or photo via ffmpeg"""
+ def __init__(self, ui, item):
+  super(MediaThumbnailTask, self).__init__(ui)
+  self.item = item
+
+ def do(self, arg):
+  try:
+   return pmca_media.generateThumbnailPng(self.item.path, maxWidth=210, maxHeight=145)
+  except Exception:
+   return None
+
+ def doAfter(self, pngData):
+  self.ui.onThumbnailReady(self.item, pngData)
+
+
+class MediaImportTask(BackgroundTask):
+ """Task to import (and optionally merge/remux) selected media files"""
+ def doBefore(self):
+  items = self.ui.getCheckedItems()
+  destDir = self.ui.getDestDir()
+  mergeVideos = self.ui.mergeVar.get()
+  remuxMts = self.ui.remuxVar.get()
+  if not items:
+   print('\nNo media files checked for import.')
+   return None
+  if not destDir:
+   print('\nPlease select an import destination folder.')
+   return None
+  pmca_media.saveSettings({'import_dest': destDir})
+  self.ui.setControlsState(DISABLED)
+  return items, destDir, mergeVideos, remuxMts
+
+ def do(self, args):
+  if not args:
+   return None
+  items, destDir, mergeVideos, remuxMts = args
+  try:
+   print('')
+   return pmca_media.importMedia(
+    items,
+    destDir,
+    mergeVideos=mergeVideos,
+    remuxMts=remuxMts,
+    progressCb=print,
+   )
+  except Exception:
+   traceback.print_exc()
+   return None
+
+ def doAfter(self, result):
+  self.ui.setControlsState(NORMAL)
+
+
 class MainUi(UiRoot):
  """Main window"""
  def __init__(self, title):
   UiRoot.__init__(self)
 
   self.title(title)
-  self.geometry('450x500')
-  self['menu'] = Menu(self)
+  self.geometry('720x620')
+  menubar = Menu(self)
+  self['menu'] = menubar
 
   tabs = Notebook(self, padding=5)
   tabs.pack(fill=X)
 
-  tabs.add(InfoFrame(self, padding=10), text='Camera info')
-  tabs.add(InstallerFrame(self, padding=10), text='Install app')
-  tabs.add(UpdaterShellFrame(self, padding=10), text='Tweaks')
-  tabs.add(FirmwareFrame(self, padding=10), text='Update firmware')
+  self.infoFrame = InfoFrame(self, padding=10)
+  self.installerFrame = InstallerFrame(self, padding=10)
+  self.tweaksFrame = UpdaterShellFrame(self, padding=10)
+  self.firmwareFrame = FirmwareFrame(self, padding=10)
+  self.mediaFrame = MediaImportFrame(self, padding=10)
+
+  self.cameraMenu = Menu(menubar, tearoff=0)
+  self.cameraMenu.add_command(label='Get camera info', command=InfoTask(self.infoFrame).run)
+  self.cameraMenu.add_command(label='Exit updater / service mode', command=ExitModeTask(self.tweaksFrame).run)
+  self.cameraMenu.add_separator()
+  self.cameraMenu.add_command(label='Quit', command=self.destroy)
+  menubar.add_cascade(label='Camera', menu=self.cameraMenu)
+
+  tabs.add(self.infoFrame, text='Camera info')
+  tabs.add(self.installerFrame, text='Install app')
+  tabs.add(self.tweaksFrame, text='Tweaks')
+  tabs.add(self.firmwareFrame, text='Update firmware')
+  tabs.add(self.mediaFrame, text='Import media')
 
   docsLink = Label(self, text='Camera compatibility', foreground='blue', cursor='hand2')
   docsLink.bind('<Button-1>', lambda e: webbrowser.open_new(config.docsUrl + '/devices.html'))
@@ -232,9 +373,15 @@ class MainUi(UiRoot):
 
   logControls = Frame(self, padding=(5, 4))
   logControls.pack(fill=X)
-  Button(logControls, text='Copy log', command=self.copyLog).pack(side=LEFT)
-  Button(logControls, text='Save log...', command=self.saveLog).pack(side=LEFT, padx=(5, 0))
-  Button(logControls, text='Clear log', command=self.clearLog).pack(side=RIGHT)
+  copyBtn = Button(logControls, text='Copy log', command=self.copyLog)
+  copyBtn.pack(side=LEFT)
+  ToolTip(copyBtn, 'Copy all output from the log panel to your clipboard.')
+  saveBtn = Button(logControls, text='Save log...', command=self.saveLog)
+  saveBtn.pack(side=LEFT, padx=(5, 0))
+  ToolTip(saveBtn, 'Save the log panel output to a text file.')
+  clearBtn = Button(logControls, text='Clear log', command=self.clearLog)
+  clearBtn.pack(side=RIGHT)
+  ToolTip(clearBtn, 'Clear all text from the log panel.')
 
   self.redirectStreams()
 
@@ -265,6 +412,18 @@ class MainUi(UiRoot):
   self.logText.text.delete('1.0', END)
   self.logText.text.configure(state=DISABLED)
 
+ def onModelDetected(self, model):
+  self.tweaksFrame.setDetectedModel(model)
+
+ def setUsbBusy(self, busy):
+  state = DISABLED if busy else NORMAL
+  self.infoFrame.infoButton.config(state=state)
+  self.installerFrame.installButton.config(state=state)
+  self.tweaksFrame.setButtonsState(state)
+  self.firmwareFrame.fwUpdateButton.config(state=state)
+  self.cameraMenu.entryconfig('Get camera info', state=state)
+  self.cameraMenu.entryconfig('Exit updater / service mode', state=state)
+
  def redirectStreams(self):
   for stream in ['stdout', 'stderr']:
    setattr(sys, stream, PrintRedirector(lambda str: self.run(lambda: self.log(str)), getattr(sys, stream)))
@@ -276,6 +435,7 @@ class InfoFrame(UiFrame):
 
   self.infoButton = Button(self, text='Get camera info', command=InfoTask(self).run, padding=5)
   self.infoButton.pack(fill=X)
+  ToolTip(self.infoButton, 'Read model, serial number, firmware version, and lens info from the connected Sony camera. Also works if the camera is already in updater mode.')
 
 
 class InstallerFrame(UiFrame):
@@ -299,6 +459,7 @@ class InstallerFrame(UiFrame):
 
   self.appLoadButton = Button(appFrame, text='Refresh', command=AppLoadTask(self).run)
   self.appLoadButton.grid(row=0, column=1)
+  ToolTip(self.appLoadButton, 'Reload the list of community PlayMemories Camera Apps from GitHub.')
 
   appListLink = Label(appFrame, text='Source', foreground='blue', cursor='hand2')
   appListLink.bind('<Button-1>', lambda e: webbrowser.open_new('https://github.com/' + config.githubAppListUser + '/' + config.githubAppListRepo))
@@ -314,9 +475,11 @@ class InstallerFrame(UiFrame):
 
   self.apkSelectButton = Button(apkFrame, text='Open apk...', command=self.openApk)
   self.apkSelectButton.grid(row=0, column=1)
+  ToolTip(self.apkSelectButton, 'Choose a local Android .apk file to sideload onto a PlayMemories-compatible camera.')
 
   self.installButton = Button(self, text='Install selected app', command=InstallTask(self).run, padding=5)
   self.installButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.installButton, 'Install the selected app onto a camera that supports PlayMemories Camera Apps (PMCA). Not supported on non-Wi-Fi models like NEX-3N.')
 
   self.run(AppLoadTask(self).run)
 
@@ -356,13 +519,16 @@ class FirmwareFrame(UiFrame):
 
   self.datSelectButton = Button(datFrame, text='Open...', command=self.openDat)
   self.datSelectButton.pack()
+  ToolTip(self.datSelectButton, 'Select an official Sony firmware .dat or .upd file to flash.')
 
   self.lensVar = BooleanVar(value=False)
   self.lensCheck = Checkbutton(self, text='Lens firmware update (in-place, no USB reboot)', variable=self.lensVar)
   self.lensCheck.pack(anchor=W, pady=(5, 0))
+  ToolTip(self.lensCheck, 'Enable for E-mount lens firmware updates, which transfer over Mass Storage without waiting for a camera body reboot.')
 
   self.fwUpdateButton = Button(self, text='Update firmware', command=FirmwareUpdateTask(self).run, padding=5)
   self.fwUpdateButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.fwUpdateButton, 'Flash the selected firmware file to the connected camera body or attached lens. Use a charged battery and remove the SD card first.')
 
  def openDat(self):
   fn = askopenfilename(filetypes=[('Firmware files', '.dat .upd .UPD'), ('All files', '.*')])
@@ -378,22 +544,54 @@ class FirmwareFrame(UiFrame):
 
 
 class UpdaterShellFrame(UiFrame):
+ AUTO_MODEL_LABEL = 'Auto-detect'
+
  def __init__(self, parent, **kwargs):
   UiFrame.__init__(self, parent, **kwargs)
 
+  modelFrame = Frame(self)
+  modelFrame.columnconfigure(1, weight=1)
+  modelFrame.pack(fill=X, pady=(0, 5))
+  Label(modelFrame, text='Camera model: ').grid(row=0, column=0, sticky=W)
+  self.modelCombo = Combobox(modelFrame, state='readonly')
+  self.modelCombo['values'] = [self.AUTO_MODEL_LABEL] + sorted(dict(getFdats()).keys())
+  self.modelCombo.current(0)
+  self.modelCombo.grid(row=0, column=1, sticky=W+E)
+  ToolTip(self.modelCombo, 'Camera model for updater mode. Leave on Auto-detect—it fills in automatically after Get camera info or probes the model in updater mode.')
+
   self.startUpdaterShellButton = Button(self, text='Start tweaking (updater mode)', command=StartUpdaterShellTask(self).run, padding=5)
   self.startUpdaterShellButton.pack(fill=X)
+  ToolTip(self.startUpdaterShellButton, 'Boot a temporary RAM-only tweaking shell via firmware updater mode. Requires confirming "Reset camera?" on the camera screen.')
 
   self.startSenserShellButton = Button(self, text='Start tweaking (service mode)', command=StartSenserShellTask(self).run, padding=5)
   self.startSenserShellButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.startSenserShellButton, 'Recommended on Linux. Switches directly into Sony service mode with no camera prompts to toggle languages, recording limits, and other tweaks.')
 
   self.dumpBackupButton = Button(self, text='Dump Backup.bin (service mode)', command=DumpBackupTask(self).run, padding=5)
   self.dumpBackupButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.dumpBackupButton, 'Read-only safety backup. Saves a full copy of the camera\'s internal Backup.bin settings file to disk without changing anything.')
+
+  self.exitModeButton = Button(self, text='Exit updater / service mode', command=ExitModeTask(self).run, padding=5)
+  self.exitModeButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.exitModeButton, 'Cleanly exit updater mode or service mode and return the camera to normal without removing the battery.')
+
+ def setDetectedModel(self, model):
+  values = list(self.modelCombo['values'])
+  if model in values:
+   self.modelCombo.set(model)
+
+ def getSelectedModel(self):
+  val = self.modelCombo.get()
+  if not val or val == self.AUTO_MODEL_LABEL:
+   return None
+  return val
 
  def setButtonsState(self, state):
+  self.modelCombo.config(state='readonly' if state == NORMAL else DISABLED)
   self.startUpdaterShellButton.config(state=state)
   self.startSenserShellButton.config(state=state)
   self.dumpBackupButton.config(state=state)
+  self.exitModeButton.config(state=state)
 
 
 class TweakDialog(UiDialog):
@@ -412,9 +610,11 @@ class TweakDialog(UiDialog):
 
   self.saveBackupButton = Button(top, text='Save Backup.bin...', command=self.saveBackup, padding=5)
   self.saveBackupButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.saveBackupButton, 'Save an unmodified copy of the camera\'s current Backup.bin settings file to disk.')
 
   self.applyButton = Button(top, text='Apply', command=TweakApplyTask(self).run, padding=5)
   self.applyButton.pack(fill=X, pady=(5, 0))
+  ToolTip(self.applyButton, 'Save an automatic safety snapshot to backups/, then write the checked tweak changes to the camera.')
 
   self.updateStatus()
 
@@ -453,6 +653,285 @@ class TweakDialog(UiDialog):
   UiDialog.cancel(self, event)
   if self.endFlag:
    self.endFlag.set()
+
+
+class MediaImportFrame(UiFrame):
+ """Import videos and photos from a mounted Sony SD card with thumbnails and optional merge"""
+ def __init__(self, parent, **kwargs):
+  UiFrame.__init__(self, parent, **kwargs)
+  self._items = []
+  self._checked = set()
+  self._thumbCache = {}
+  self._currentPreviewPath = None
+  self._currentPhotoImage = None
+
+  # Source SD card / folder row
+  srcFrame = Frame(self)
+  srcFrame.columnconfigure(1, weight=1)
+  srcFrame.pack(fill=X)
+  Label(srcFrame, text='SD / Source:').grid(row=0, column=0, sticky=W, padx=(0, 5))
+  self.srcEntry = Entry(srcFrame)
+  self.srcEntry.grid(row=0, column=1, sticky=W+E)
+  ToolTip(self.srcEntry, 'Path to your mounted Sony SD card (e.g. /media/.../disk) or any folder containing videos/photos.')
+
+  self.detectBtn = Button(srcFrame, text='Detect', command=self.autoDetect)
+  self.detectBtn.grid(row=0, column=2, padx=(4, 0))
+  ToolTip(self.detectBtn, 'Automatically detect a mounted Sony camera SD card and scan for videos and photos.')
+
+  self.srcBrowseBtn = Button(srcFrame, text='Browse...', command=self.browseSource)
+  self.srcBrowseBtn.grid(row=0, column=3, padx=(4, 0))
+  ToolTip(self.srcBrowseBtn, 'Choose an SD card or media folder manually.')
+
+  self.scanBtn = Button(srcFrame, text='Scan', command=MediaScanTask(self).run)
+  self.scanBtn.grid(row=0, column=4, padx=(4, 0))
+  ToolTip(self.scanBtn, 'Rescan the source folder for AVCHD (.MTS), MP4, JPG, and RAW (.ARW) files.')
+
+  # Destination folder row
+  destFrame = Frame(self)
+  destFrame.columnconfigure(1, weight=1)
+  destFrame.pack(fill=X, pady=(5, 0))
+  Label(destFrame, text='Import to:').grid(row=0, column=0, sticky=W, padx=(0, 5))
+  self.destEntry = Entry(destFrame)
+  self.destEntry.insert(0, pmca_media.getDefaultImportDest())
+  self.destEntry.grid(row=0, column=1, sticky=W+E)
+  ToolTip(self.destEntry, 'Destination folder for imported files. Defaults to /mnt/Secondary/Videos (if present) or ~/Videos, and remembers your last choice.')
+
+  self.destBrowseBtn = Button(destFrame, text='Browse...', command=self.browseDest)
+  self.destBrowseBtn.grid(row=0, column=2, padx=(4, 0))
+  ToolTip(self.destBrowseBtn, 'Select the folder where imported/merged videos and photos will be saved.')
+
+  # Quick-select bar
+  selFrame = Frame(self)
+  selFrame.pack(fill=X, pady=(6, 2))
+  self.selAllBtn = Button(selFrame, text='All', width=6, command=lambda: self.selectByFilter('all'))
+  self.selAllBtn.pack(side=LEFT)
+  ToolTip(self.selAllBtn, 'Check all listed videos and photos.')
+  self.selVidBtn = Button(selFrame, text='Videos', width=7, command=lambda: self.selectByFilter('video'))
+  self.selVidBtn.pack(side=LEFT, padx=(4, 0))
+  ToolTip(self.selVidBtn, 'Check all videos (.MTS / .MP4) and uncheck photos.')
+  self.selPhotoBtn = Button(selFrame, text='Photos', width=7, command=lambda: self.selectByFilter('photo'))
+  self.selPhotoBtn.pack(side=LEFT, padx=(4, 0))
+  ToolTip(self.selPhotoBtn, 'Check all photos (.JPG / .ARW) and uncheck videos.')
+  self.selNoneBtn = Button(selFrame, text='None', width=6, command=lambda: self.selectByFilter('none'))
+  self.selNoneBtn.pack(side=LEFT, padx=(4, 0))
+  ToolTip(self.selNoneBtn, 'Uncheck all items.')
+
+  self.summaryLabel = Label(selFrame, text='0 selected')
+  self.summaryLabel.pack(side=RIGHT)
+
+  # Split area: media list + thumbnail preview
+  bodyFrame = Frame(self)
+  bodyFrame.columnconfigure(0, weight=1)
+  bodyFrame.pack(fill=BOTH, expand=True, pady=(2, 0))
+
+  listFrame = Frame(bodyFrame)
+  listFrame.grid(row=0, column=0, sticky=N+S+W+E)
+  listFrame.columnconfigure(0, weight=1)
+  listFrame.rowconfigure(0, weight=1)
+
+  cols = ('sel', 'type', 'name', 'date', 'size')
+  self.tree = Treeview(listFrame, columns=cols, show='headings', height=7, selectmode='browse')
+  self.tree.heading('sel', text='Sel')
+  self.tree.heading('type', text='Type')
+  self.tree.heading('name', text='File')
+  self.tree.heading('date', text='Date / Time')
+  self.tree.heading('size', text='Size')
+  self.tree.column('sel', width=36, anchor=CENTER, stretch=False)
+  self.tree.column('type', width=54, anchor=CENTER, stretch=False)
+  self.tree.column('name', width=115, anchor=W)
+  self.tree.column('date', width=138, anchor=W, stretch=False)
+  self.tree.column('size', width=70, anchor=E, stretch=False)
+  self.tree.grid(row=0, column=0, sticky=N+S+W+E)
+
+  treeScroll = Scrollbar(listFrame, orient=VERTICAL, command=self.tree.yview)
+  treeScroll.grid(row=0, column=1, sticky=N+S)
+  self.tree.configure(yscrollcommand=treeScroll.set)
+
+  self.tree.bind('<Button-1>', self._onTreeClick)
+  self.tree.bind('<Double-1>', self._onTreeToggle)
+  self.tree.bind('<space>', self._onTreeToggle)
+  self.tree.bind('<<TreeviewSelect>>', self._onTreeSelect)
+
+  previewFrame = Labelframe(bodyFrame, text='Preview', padding=4)
+  previewFrame.grid(row=0, column=1, sticky=N+S+E, padx=(8, 0))
+  self.previewImageLabel = tk.Label(
+   previewFrame,
+   text='Select a file\nto preview',
+   width=26,
+   height=9,
+   background='#222222',
+   foreground='#cccccc',
+   relief='sunken',
+  )
+  self.previewImageLabel.pack()
+  self.previewMetaLabel = Label(previewFrame, text='', wraplength=210, justify=LEFT)
+  self.previewMetaLabel.pack(fill=X, pady=(4, 0))
+
+  # Import options & button
+  optFrame = Frame(self)
+  optFrame.pack(fill=X, pady=(6, 0))
+
+  self.mergeVar = BooleanVar(value=True)
+  self.mergeCheck = Checkbutton(optFrame, text='Merge selected videos into one .mp4', variable=self.mergeVar)
+  self.mergeCheck.pack(side=LEFT)
+  ToolTip(self.mergeCheck, 'When 2 or more videos are checked, join them in chronological order into one lossless-video .mp4 file (great for split Sony AVCHD .MTS recordings).')
+
+  self.remuxVar = BooleanVar(value=True)
+  self.remuxCheck = Checkbutton(optFrame, text='Convert .MTS to .mp4', variable=self.remuxVar)
+  self.remuxCheck.pack(side=LEFT, padx=(10, 0))
+  ToolTip(self.remuxCheck, 'Wrap single AVCHD .MTS clips into standard .mp4 without re-encoding video so they play everywhere.')
+
+  self.importBtn = Button(self, text='Import selected', command=MediaImportTask(self).run, padding=5)
+  self.importBtn.pack(fill=X, pady=(5, 0))
+  ToolTip(self.importBtn, 'Copy (and optionally merge/remux) all checked videos and photos to the destination folder.')
+
+  self.run(self.autoDetect)
+
+ def getSourceDir(self):
+  return self.srcEntry.get().strip()
+
+ def setSourceDir(self, path):
+  self.srcEntry.delete(0, END)
+  self.srcEntry.insert(0, path)
+
+ def getDestDir(self):
+  return self.destEntry.get().strip()
+
+ def autoDetect(self):
+  mounts = pmca_media.findSonyMounts()
+  if mounts:
+   self.setSourceDir(mounts[0])
+   MediaScanTask(self).run()
+
+ def browseSource(self):
+  initial = self.getSourceDir() or '/media'
+  fn = askdirectory(title='Select Sony SD Card or Media Folder', initialdir=initial if os.path.isdir(initial) else os.path.expanduser('~'))
+  if fn:
+   self.setSourceDir(fn)
+   MediaScanTask(self).run()
+
+ def browseDest(self):
+  initial = self.getDestDir() or os.path.expanduser('~')
+  fn = askdirectory(title='Select Import Destination Folder', initialdir=initial if os.path.isdir(initial) else os.path.expanduser('~'))
+  if fn:
+   self.destEntry.delete(0, END)
+   self.destEntry.insert(0, fn)
+   pmca_media.saveSettings({'import_dest': fn})
+
+ def setMediaItems(self, items):
+  self._items = items
+  self._checked = set()
+  self._currentPreviewPath = None
+  self._currentPhotoImage = None
+  for row in self.tree.get_children():
+   self.tree.delete(row)
+  for idx, item in enumerate(items):
+   self.tree.insert(
+    '', END, iid=str(idx),
+    values=('[ ]', item.kind, item.name, pmca_media.formatTimestamp(item.mtime), pmca_media.formatSize(item.size)),
+   )
+  self.previewImageLabel.configure(image='', text='Select a file\nto preview', width=26, height=9)
+  self.previewMetaLabel.configure(text='')
+  self._updateSummary()
+
+ def _toggleIndex(self, idx):
+  if idx < 0 or idx >= len(self._items):
+   return
+  if idx in self._checked:
+   self._checked.remove(idx)
+  else:
+   self._checked.add(idx)
+  mark = '[X]' if idx in self._checked else '[ ]'
+  self.tree.set(str(idx), 'sel', mark)
+  self._updateSummary()
+
+ def _onTreeClick(self, event):
+  region = self.tree.identify('region', event.x, event.y)
+  if region != 'cell':
+   return
+  col = self.tree.identify_column(event.x)
+  rowId = self.tree.identify_row(event.y)
+  if rowId and col == '#1':
+   self._toggleIndex(int(rowId))
+
+ def _onTreeToggle(self, event=None):
+  sel = self.tree.selection()
+  if sel:
+   self._toggleIndex(int(sel[0]))
+
+ def _onTreeSelect(self, event=None):
+  sel = self.tree.selection()
+  if not sel:
+   return
+  item = self._items[int(sel[0])]
+  self._currentPreviewPath = item.path
+  self.previewMetaLabel.configure(
+   text='%s (%s)\n%s  •  %s' % (item.name, item.kind, pmca_media.formatTimestamp(item.mtime), pmca_media.formatSize(item.size))
+  )
+  if item.path in self._thumbCache:
+   self._displayThumbnail(self._thumbCache[item.path])
+  else:
+   self.previewImageLabel.configure(image='', text='Loading preview...', width=26, height=9)
+   MediaThumbnailTask(self, item).run()
+
+ def onThumbnailReady(self, item, pngData):
+  if pngData:
+   self._thumbCache[item.path] = pngData
+  if self._currentPreviewPath == item.path:
+   self._displayThumbnail(pngData)
+
+ def _displayThumbnail(self, pngData):
+  if not pngData:
+   self.previewImageLabel.configure(image='', text='No preview\navailable', width=26, height=9)
+   self._currentPhotoImage = None
+   return
+  try:
+   photo = tk.PhotoImage(data=pngData)
+   self._currentPhotoImage = photo
+   self.previewImageLabel.configure(image=photo, text='', width=210, height=145)
+  except Exception:
+   self.previewImageLabel.configure(image='', text='Preview error', width=26, height=9)
+   self._currentPhotoImage = None
+
+ def selectByFilter(self, mode):
+  self._checked = set()
+  for idx, item in enumerate(self._items):
+   checked = (
+    mode == 'all'
+    or (mode == 'video' and item.category == 'video')
+    or (mode == 'photo' and item.category == 'photo')
+   )
+   if checked:
+    self._checked.add(idx)
+   self.tree.set(str(idx), 'sel', '[X]' if checked else '[ ]')
+  self._updateSummary()
+
+ def getCheckedItems(self):
+  return [self._items[i] for i in sorted(self._checked) if i < len(self._items)]
+
+ def _updateSummary(self):
+  checked = self.getCheckedItems()
+  nVid = sum(1 for it in checked if it.category == 'video')
+  nPhoto = sum(1 for it in checked if it.category == 'photo')
+  totalSize = sum(it.size for it in checked)
+  if not checked:
+   self.summaryLabel.configure(text='%d found  •  0 selected' % len(self._items))
+  else:
+   self.summaryLabel.configure(
+    text='%d video%s, %d photo%s selected (%s)' % (
+     nVid, '' if nVid == 1 else 's',
+     nPhoto, '' if nPhoto == 1 else 's',
+     pmca_media.formatSize(totalSize),
+    )
+   )
+
+ def setControlsState(self, state):
+  for widget in [
+   self.detectBtn, self.srcBrowseBtn, self.scanBtn, self.destBrowseBtn,
+   self.selAllBtn, self.selVidBtn, self.selPhotoBtn, self.selNoneBtn,
+   self.mergeCheck, self.remuxCheck, self.importBtn,
+  ]:
+   widget.config(state=state)
 
 
 def main():

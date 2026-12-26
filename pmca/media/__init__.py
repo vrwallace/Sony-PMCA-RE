@@ -1,0 +1,305 @@
+"""Media discovery, thumbnail preview, and import/merge helpers for Sony cameras."""
+
+from collections import namedtuple
+from datetime import datetime
+import getpass
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+
+MediaItem = namedtuple('MediaItem', 'path, name, kind, category, size, mtime')
+
+VIDEO_EXTS = {
+ '.mts': 'AVCHD',
+ '.m2ts': 'AVCHD',
+ '.mp4': 'MP4',
+}
+
+PHOTO_EXTS = {
+ '.jpg': 'JPG',
+ '.jpeg': 'JPG',
+ '.arw': 'RAW',
+}
+
+SONY_MEDIA_SUBDIRS = [
+ os.path.join('PRIVATE', 'AVCHD', 'BDMV', 'STREAM'),
+ 'MP_ROOT',
+ os.path.join('PRIVATE', 'M4ROOT', 'CLIP'),
+ 'DCIM',
+]
+
+SETTINGS_PATH = os.path.join(os.path.expanduser('~'), '.config', 'sony-pmca-re', 'settings.json')
+
+
+def loadSettings():
+ try:
+  with open(SETTINGS_PATH, 'r', encoding='utf-8') as f:
+   data = json.load(f)
+   if isinstance(data, dict):
+    return data
+ except Exception:
+  pass
+ return {}
+
+
+def saveSettings(updates):
+ data = loadSettings()
+ data.update(updates)
+ try:
+  os.makedirs(os.path.dirname(SETTINGS_PATH), exist_ok=True)
+  with open(SETTINGS_PATH, 'w', encoding='utf-8') as f:
+   json.dump(data, f, indent=2)
+ except OSError:
+  pass
+
+
+def getDefaultImportDest():
+ saved = loadSettings().get('import_dest')
+ if saved:
+  return saved
+ for candidate in [
+  '/mnt/Secondary/Videos',
+  os.path.join(os.path.expanduser('~'), 'Videos'),
+  os.path.expanduser('~'),
+ ]:
+  if os.path.isdir(candidate):
+   return candidate
+ return os.path.expanduser('~')
+
+
+def formatSize(numBytes):
+ size = float(numBytes)
+ for unit in ['B', 'KB', 'MB', 'GB', 'TB']:
+  if size < 1024.0 or unit == 'TB':
+   return ('%.1f %s' % (size, unit)) if unit != 'B' else ('%d B' % int(size))
+  size /= 1024.0
+
+
+def formatTimestamp(mtime):
+ return datetime.fromtimestamp(mtime).strftime('%Y-%m-%d %H:%M:%S')
+
+
+def _hasSonyMediaStructure(root):
+ return any(os.path.isdir(os.path.join(root, sub)) for sub in SONY_MEDIA_SUBDIRS)
+
+
+def findSonyMounts():
+ """Find mounted directories that look like a Sony camera SD card."""
+ roots = []
+ if sys.platform.startswith('linux'):
+  user = getpass.getuser()
+  for base in [
+   os.path.join('/media', user),
+   os.path.join('/run/media', user),
+   '/mnt',
+  ]:
+   if os.path.isdir(base):
+    try:
+     for entry in sorted(os.listdir(base)):
+      full = os.path.join(base, entry)
+      if os.path.isdir(full) and entry.upper() != 'PMHOME':
+       roots.append(full)
+    except OSError:
+     pass
+ elif sys.platform == 'darwin':
+  if os.path.isdir('/Volumes'):
+   try:
+    for entry in sorted(os.listdir('/Volumes')):
+     full = os.path.join('/Volumes', entry)
+     if os.path.isdir(full) and entry.upper() != 'PMHOME':
+      roots.append(full)
+   except OSError:
+    pass
+ elif sys.platform == 'win32':
+  import string
+  for letter in string.ascii_uppercase[3:]:
+   drive = '%s:\\' % letter
+   if os.path.isdir(drive):
+    roots.append(drive)
+
+ sonyMounts = [r for r in roots if _hasSonyMediaStructure(r)]
+ return sonyMounts
+
+
+def scanMedia(rootPath):
+ """Scan a Sony SD card root (or any selected folder) for videos and photos."""
+ if not rootPath or not os.path.isdir(rootPath):
+  return []
+
+ searchDirs = [os.path.join(rootPath, sub) for sub in SONY_MEDIA_SUBDIRS if os.path.isdir(os.path.join(rootPath, sub))]
+ if not searchDirs:
+  searchDirs = [rootPath]
+
+ items = []
+ seen = set()
+ for base in searchDirs:
+  for dirpath, dirnames, filenames in os.walk(base):
+   dirnames.sort()
+   for fn in sorted(filenames):
+    if fn.startswith('.'):
+     continue
+    ext = os.path.splitext(fn)[1].lower()
+    if ext in VIDEO_EXTS:
+     kind = VIDEO_EXTS[ext]
+     category = 'video'
+    elif ext in PHOTO_EXTS:
+     kind = PHOTO_EXTS[ext]
+     category = 'photo'
+    else:
+     continue
+    fullPath = os.path.join(dirpath, fn)
+    real = os.path.realpath(fullPath)
+    if real in seen:
+     continue
+    seen.add(real)
+    try:
+     st = os.stat(fullPath)
+    except OSError:
+     continue
+    items.append(MediaItem(fullPath, fn, kind, category, st.st_size, st.st_mtime))
+
+ items.sort(key=lambda item: (item.mtime, item.name))
+ return items
+
+
+def generateThumbnailPng(path, maxWidth=220, maxHeight=160):
+ """Extract a scaled PNG thumbnail for a video or photo using ffmpeg."""
+ ffmpeg = shutil.which('ffmpeg')
+ if not ffmpeg or not os.path.isfile(path):
+  return None
+
+ ext = os.path.splitext(path)[1].lower()
+ isVideo = ext in VIDEO_EXTS
+ scale = 'scale=%d:%d:force_original_aspect_ratio=decrease' % (maxWidth, maxHeight)
+
+ seekOffsets = ['1', '0'] if isVideo else [None]
+ for seek in seekOffsets:
+  cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error']
+  if seek is not None:
+   cmd += ['-ss', seek]
+  cmd += ['-i', path, '-frames:v', '1', '-vf', scale, '-f', 'image2pipe', '-vcodec', 'png', '-']
+  try:
+   res = subprocess.run(cmd, capture_output=True, timeout=15)
+   if res.returncode == 0 and res.stdout.startswith(b'\x89PNG'):
+    return res.stdout
+  except Exception:
+   return None
+ return None
+
+
+def _uniquePath(destDir, filename):
+ base, ext = os.path.splitext(filename)
+ candidate = os.path.join(destDir, filename)
+ i = 1
+ while os.path.exists(candidate):
+  candidate = os.path.join(destDir, '%s_%d%s' % (base, i, ext))
+  i += 1
+ return candidate
+
+
+def _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=None):
+ res = subprocess.run(cmd, capture_output=True, text=True)
+ if res.returncode == 0 and os.path.isfile(outPath):
+  return
+ if fallbackCmd:
+  res2 = subprocess.run(fallbackCmd, capture_output=True, text=True)
+  if res2.returncode == 0 and os.path.isfile(outPath):
+   return
+  raise Exception('ffmpeg failed: %s' % (res2.stderr.strip() or res.stderr.strip()))
+ raise Exception('ffmpeg failed: %s' % res.stderr.strip())
+
+
+def _concatEscape(path):
+ return path.replace("'", "'\\''")
+
+
+def importMedia(items, destDir, mergeVideos=False, remuxMts=True, progressCb=None):
+ """Import selected media items into destDir, optionally merging videos and remuxing AVCHD .MTS."""
+ if not items:
+  return []
+ if not destDir:
+  raise ValueError('No destination folder specified')
+
+ os.makedirs(destDir, exist_ok=True)
+ log = progressCb or (lambda msg: None)
+ ffmpeg = shutil.which('ffmpeg')
+
+ videos = sorted([it for it in items if it.category == 'video'], key=lambda it: (it.mtime, it.name))
+ photos = sorted([it for it in items if it.category == 'photo'], key=lambda it: (it.mtime, it.name))
+ outputs = []
+
+ if videos and mergeVideos and len(videos) >= 2:
+  if not ffmpeg:
+   raise Exception('ffmpeg is required to merge videos, but was not found in PATH.')
+  stamp = datetime.fromtimestamp(videos[0].mtime).strftime('%Y%m%d_%H%M%S')
+  outPath = _uniquePath(destDir, 'Sony_%s_merged.mp4' % stamp)
+  log('Merging %d videos into %s...' % (len(videos), outPath))
+  with tempfile.NamedTemporaryFile('w', suffix='.txt', delete=False, encoding='utf-8') as tf:
+   listPath = tf.name
+   for v in videos:
+    tf.write("file '%s'\n" % _concatEscape(os.path.abspath(v.path)))
+  try:
+   cmd = [
+    ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'concat', '-safe', '0', '-i', listPath,
+    '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+    outPath,
+   ]
+   fallback = [
+    ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+    '-f', 'concat', '-safe', '0', '-i', listPath,
+    '-c', 'copy', '-movflags', '+faststart',
+    outPath,
+   ]
+   _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
+  finally:
+   try:
+    os.remove(listPath)
+   except OSError:
+    pass
+  try:
+   os.utime(outPath, (videos[0].mtime, videos[0].mtime))
+  except OSError:
+   pass
+  outputs.append(outPath)
+  log('Merged video saved: %s (%s)' % (outPath, formatSize(os.path.getsize(outPath))))
+ else:
+  for v in videos:
+   ext = os.path.splitext(v.name)[1].lower()
+   stem = os.path.splitext(v.name)[0]
+   stamp = datetime.fromtimestamp(v.mtime).strftime('%Y%m%d_%H%M%S')
+   if remuxMts and ext in ('.mts', '.m2ts') and ffmpeg:
+    outPath = _uniquePath(destDir, 'Sony_%s_%s.mp4' % (stamp, stem))
+    log('Importing & remuxing %s -> %s...' % (v.name, os.path.basename(outPath)))
+    cmd = [
+     ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+     '-i', v.path, '-c:v', 'copy', '-c:a', 'aac', '-b:a', '192k', '-movflags', '+faststart',
+     outPath,
+    ]
+    fallback = [
+     ffmpeg, '-hide_banner', '-loglevel', 'error', '-y',
+     '-i', v.path, '-c', 'copy', '-movflags', '+faststart',
+     outPath,
+    ]
+    _runFfmpegRemuxOrMerge(cmd, outPath, fallbackCmd=fallback)
+    try:
+     os.utime(outPath, (v.mtime, v.mtime))
+    except OSError:
+     pass
+   else:
+    outPath = _uniquePath(destDir, v.name)
+    log('Copying %s -> %s...' % (v.name, os.path.basename(outPath)))
+    shutil.copy2(v.path, outPath)
+   outputs.append(outPath)
+
+ for p in photos:
+  outPath = _uniquePath(destDir, p.name)
+  log('Copying %s -> %s...' % (p.name, os.path.basename(outPath)))
+  shutil.copy2(p.path, outPath)
+  outputs.append(outPath)
+
+ log('Import complete (%d output file%s in %s)' % (len(outputs), '' if len(outputs) == 1 else 's', destDir))
+ return outputs

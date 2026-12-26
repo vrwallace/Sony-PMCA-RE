@@ -47,6 +47,9 @@ def main():
  updaterShellMode.add_argument('-m', dest='model', help='model name')
  serviceShell = subparsers.add_parser('serviceshell', description='Launch service mode shell')
  serviceShell.add_argument('-d', dest='driver', choices=drivers, help='specify the driver')
+ exitMode = subparsers.add_parser('exit_mode', description='Exit updater or service mode')
+ exitMode.add_argument('-d', dest='driver', choices=drivers, help='specify the driver')
+ exitMode.add_argument('-m', dest='model', help='model name (optional, for updater mode)')
  guessFirmware = subparsers.add_parser('guess_firmware', description='Guess the applicable firmware file')
  guessFirmware.add_argument('-d', dest='driver', choices=drivers, help='specify the driver')
  guessFirmware.add_argument('-f', dest='file', type=argparse.FileType('rb'), required=True, help='input file')
@@ -89,6 +92,8 @@ def main():
   updaterShellCommand(args.model, args.fdatFile, args.driver)
  elif args.command == 'serviceshell':
   senserShellCommand(args.driver)
+ elif args.command == 'exit_mode':
+  exitModeCommand(args.driver, model=args.model)
  elif args.command == 'guess_firmware':
   guessFirmwareCommand(args.file, args.driver)
  elif args.command == 'gps':

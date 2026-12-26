@@ -91,6 +91,9 @@ Whenever tweaks are applied, a timestamped copy of your original `Backup.bin` is
 python pmca-console.py print_backup --summary backups/Backup_....bin
 ```
 
+### Media Import (GUI)
+In `pmca-gui`, the **Import media** tab auto-detects mounted Sony SD cards (`PRIVATE/AVCHD/BDMV/STREAM`, `MP_ROOT`, `DCIM`), displays file timestamps and live `ffmpeg` thumbnails, lets you pick any destination folder (remembering your last choice), and can losslessly merge multiple split AVCHD `.MTS` recordings into a single `.mp4` file.
+
 #### Windows Drivers
 To use service mode on Windows, custom drivers have to be installed using [Zadig](http://zadig.akeo.ie/):
 * Make sure the camera is connected in mass storage mode.
