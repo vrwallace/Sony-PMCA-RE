@@ -389,7 +389,8 @@ class MainUi(UiRoot):
   UiRoot.__init__(self)
 
   self.title(title)
-  self.geometry('720x620')
+  self.geometry('820x740')
+  self.minsize(760, 680)
   menubar = Menu(self)
   self['menu'] = menubar
 
@@ -862,17 +863,20 @@ class MediaImportFrame(UiFrame):
   self.videoDenoiseCheck.pack(side=LEFT, padx=(10, 0))
   ToolTip(self.videoDenoiseCheck, 'Smooth high-ISO video grain using ffmpeg hqdn3d. Re-encodes video (uses NVIDIA GPU if available, otherwise libx264 CRF 18).')
 
+  cacheFrame = Frame(self)
+  cacheFrame.pack(fill=X, pady=(4, 0))
+
   self.keepCacheVar = BooleanVar(value=True)
-  self.keepCacheCheck = Checkbutton(nrFrame, text='Keep staging cache', variable=self.keepCacheVar)
-  self.keepCacheCheck.pack(side=LEFT, padx=(10, 0))
+  self.keepCacheCheck = Checkbutton(cacheFrame, text='Keep staging cache', variable=self.keepCacheVar)
+  self.keepCacheCheck.pack(side=LEFT)
   ToolTip(self.keepCacheCheck, 'Keep copied raw video files in <Import to>/.pmca_cache so re-running with different merge or noise-reduction options skips the slow USB copy.')
 
-  self.clearCacheBtn = Button(nrFrame, text='Clear cache', command=self.clearStagingCache)
+  self.clearCacheBtn = Button(cacheFrame, text='Clear cache', command=self.clearStagingCache)
   self.clearCacheBtn.pack(side=RIGHT)
   ToolTip(self.clearCacheBtn, 'Delete checked cached files (when viewing cache with clips checked), or clear all cached staging files from <Import to>/.pmca_cache.')
 
-  self.loadCacheBtn = Button(nrFrame, text='Load cache', command=self.loadStagingCache)
-  self.loadCacheBtn.pack(side=RIGHT, padx=(0, 4))
+  self.loadCacheBtn = Button(cacheFrame, text='Load cache', command=self.loadStagingCache)
+  self.loadCacheBtn.pack(side=RIGHT, padx=(0, 6))
   ToolTip(self.loadCacheBtn, 'Load previously cached staging videos from <Import to>/.pmca_cache so you can re-merge or re-render with noise reduction even after unplugging the camera.')
 
   progFrame = Frame(self)
