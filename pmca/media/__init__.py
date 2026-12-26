@@ -326,13 +326,42 @@ def openFolder(path):
   os.startfile(path)
 
 
+def isRemovableMount(path):
+ """Return True if path resides on a removable/USB block device (Linux)."""
+ if not path or not os.path.exists(path):
+  return False
+ if not sys.platform.startswith('linux'):
+  return True
+ if not (shutil.which('findmnt') and shutil.which('lsblk')):
+  return path.startswith(('/media/', '/run/media/'))
+ try:
+  res = subprocess.run(['findmnt', '-n', '-o', 'SOURCE', '--target', path], capture_output=True, text=True, timeout=5)
+  dev = res.stdout.strip()
+  if not dev.startswith('/dev/'):
+   return False
+  # Check transport & removable flag on the parent disk as well as the partition
+  info = subprocess.run(['lsblk', '-n', '-o', 'TRAN,RM', '-s', dev], capture_output=True, text=True, timeout=5)
+  lines = [line.strip().lower() for line in info.stdout.splitlines() if line.strip()]
+  for line in lines:
+   parts = line.split()
+   if 'usb' in parts or 'mmc' in parts:
+    return True
+   if parts and parts[-1] == '1':
+    return True
+  return False
+ except Exception:
+  return path.startswith(('/media/', '/run/media/'))
+
+
 def safeEjectMount(mountPath, logCb=None):
- """Safely unmount a mounted SD card path before unplugging USB."""
+ """Safely unmount a removable USB/SD card path before unplugging USB."""
  log = logCb or (lambda msg: None)
  if not mountPath or not os.path.exists(mountPath):
   raise Exception('Mount path not found: %s' % mountPath)
 
  if sys.platform.startswith('linux'):
+  if not isRemovableMount(mountPath):
+   raise Exception('%s is on a local/non-removable drive. Click Detect to select your camera SD card before ejecting.' % mountPath)
   if shutil.which('findmnt') and shutil.which('udisksctl'):
    res = subprocess.run(['findmnt', '-n', '-o', 'SOURCE', '--target', mountPath], capture_output=True, text=True)
    dev = res.stdout.strip()

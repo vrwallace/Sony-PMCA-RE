@@ -886,6 +886,7 @@ class MediaImportFrame(UiFrame):
   self.importBtn.pack(fill=X, pady=(5, 0))
   ToolTip(self.importBtn, 'Copy (or reuse cached local staging files) and merge/remux/denoise all checked videos and photos to the destination folder.')
 
+  self.updateEjectButton()
   self.updateCacheButton()
   self.run(lambda: self.autoDetect(quiet=True))
 
@@ -895,6 +896,13 @@ class MediaImportFrame(UiFrame):
  def setSourceDir(self, path):
   self.srcEntry.delete(0, END)
   self.srcEntry.insert(0, path)
+  self.updateEjectButton()
+
+ def updateEjectButton(self):
+  src = self.getSourceDir()
+  dest = self.getDestDir()
+  canEject = bool(src) and not pmca_media.isCacheDir(dest, src) and pmca_media.isRemovableMount(src)
+  self.ejectBtn.configure(state=NORMAL if canEject else DISABLED)
 
  def getDestDir(self):
   return self.destEntry.get().strip()
@@ -1091,7 +1099,7 @@ class MediaImportFrame(UiFrame):
 
  def setControlsState(self, state):
   for widget in [
-   self.detectBtn, self.srcBrowseBtn, self.scanBtn, self.ejectBtn,
+   self.detectBtn, self.srcBrowseBtn, self.scanBtn,
    self.destBrowseBtn, self.openDestBtn,
    self.selAllBtn, self.selVidBtn, self.selPhotoBtn, self.selNoneBtn,
    self.mergeCheck, self.remuxCheck, self.openAfterCheck,
@@ -1099,9 +1107,11 @@ class MediaImportFrame(UiFrame):
   ]:
    widget.config(state=state)
   if state == DISABLED:
+   self.ejectBtn.config(state=DISABLED)
    self.loadCacheBtn.config(state=DISABLED)
    self.clearCacheBtn.config(state=DISABLED)
   else:
+   self.updateEjectButton()
    self.updateCacheButton()
 
 
