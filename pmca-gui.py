@@ -303,6 +303,7 @@ class MediaImportTask(BackgroundTask):
   destDir = self.ui.getDestDir()
   mergeVideos = self.ui.mergeVar.get()
   remuxMts = self.ui.remuxVar.get()
+  openAfter = self.ui.openAfterVar.get()
   if not items:
    print('\nNo media files checked for import.')
    return None
@@ -311,26 +312,67 @@ class MediaImportTask(BackgroundTask):
    return None
   pmca_media.saveSettings({'import_dest': destDir})
   self.ui.setControlsState(DISABLED)
-  return items, destDir, mergeVideos, remuxMts
+  self.ui.setProgress(0.0, 'Starting import...')
+  return items, destDir, mergeVideos, remuxMts, openAfter
 
  def do(self, args):
   if not args:
    return None
-  items, destDir, mergeVideos, remuxMts = args
+  items, destDir, mergeVideos, remuxMts, openAfter = args
   try:
    print('')
-   return pmca_media.importMedia(
+   def onStatus(pct, text):
+    self.ui.run(lambda p=pct, t=text: self.ui.setProgress(p, t))
+   outputs = pmca_media.importMedia(
     items,
     destDir,
     mergeVideos=mergeVideos,
     remuxMts=remuxMts,
     progressCb=print,
+    statusCb=onStatus,
    )
+   return destDir, outputs, openAfter
   except Exception:
    traceback.print_exc()
+   self.ui.run(lambda: self.ui.setProgress(0.0, 'Import failed (see log)'))
    return None
 
  def doAfter(self, result):
+  self.ui.setControlsState(NORMAL)
+  if result:
+   destDir, outputs, openAfter = result
+   if openAfter and outputs:
+    try:
+     pmca_media.openFolder(destDir)
+    except Exception as e:
+     print('Could not open folder: %s' % e)
+
+
+class MediaEjectTask(BackgroundTask):
+ """Task to safely unmount the mounted Sony SD card"""
+ def doBefore(self):
+  srcDir = self.ui.getSourceDir()
+  if not srcDir:
+   print('\nNo source folder selected to eject.')
+   return None
+  self.ui.setControlsState(DISABLED)
+  return srcDir
+
+ def do(self, srcDir):
+  if not srcDir:
+   return False
+  try:
+   print('')
+   pmca_media.safeEjectMount(srcDir, logCb=print)
+   return True
+  except Exception as e:
+   print('Safe eject failed: %s' % e)
+   return False
+
+ def doAfter(self, ok):
+  if ok:
+   self.ui.setMediaItems([])
+   self.ui.setProgress(0.0, 'Safely ejected — OK to unplug USB')
   self.ui.setControlsState(NORMAL)
 
 
@@ -691,6 +733,10 @@ class MediaImportFrame(UiFrame):
   self.scanBtn.grid(row=0, column=4, padx=(4, 0))
   ToolTip(self.scanBtn, 'Rescan the source folder for AVCHD (.MTS), MP4, JPG, and RAW (.ARW) files.')
 
+  self.ejectBtn = Button(srcFrame, text='Eject SD', command=MediaEjectTask(self).run)
+  self.ejectBtn.grid(row=0, column=5, padx=(4, 0))
+  ToolTip(self.ejectBtn, 'Safely unmount the camera SD card so you can unplug USB without risking corrupted files.')
+
   # Destination folder row
   destFrame = Frame(self)
   destFrame.columnconfigure(1, weight=1)
@@ -704,6 +750,10 @@ class MediaImportFrame(UiFrame):
   self.destBrowseBtn = Button(destFrame, text='Browse...', command=self.browseDest)
   self.destBrowseBtn.grid(row=0, column=2, padx=(4, 0))
   ToolTip(self.destBrowseBtn, 'Select the folder where imported/merged videos and photos will be saved.')
+
+  self.openDestBtn = Button(destFrame, text='Open folder', command=self.openDestFolder)
+  self.openDestBtn.grid(row=0, column=3, padx=(4, 0))
+  ToolTip(self.openDestBtn, 'Open the import destination folder in your file manager.')
 
   # Quick-select bar
   selFrame = Frame(self)
@@ -786,6 +836,19 @@ class MediaImportFrame(UiFrame):
   self.remuxCheck.pack(side=LEFT, padx=(10, 0))
   ToolTip(self.remuxCheck, 'Copy single AVCHD .MTS clips to local disk first, then wrap into standard .mp4 without re-encoding video.')
 
+  self.openAfterVar = BooleanVar(value=True)
+  self.openAfterCheck = Checkbutton(optFrame, text='Open folder when done', variable=self.openAfterVar)
+  self.openAfterCheck.pack(side=RIGHT)
+  ToolTip(self.openAfterCheck, 'Automatically open the destination folder in your file manager when import finishes.')
+
+  progFrame = Frame(self)
+  progFrame.columnconfigure(0, weight=1)
+  progFrame.pack(fill=X, pady=(5, 0))
+  self.progressBar = Progressbar(progFrame, orient=HORIZONTAL, mode='determinate', maximum=100)
+  self.progressBar.grid(row=0, column=0, sticky=W+E)
+  self.progressLabel = Label(progFrame, text='Ready')
+  self.progressLabel.grid(row=0, column=1, sticky=E, padx=(8, 0))
+
   self.importBtn = Button(self, text='Import selected', command=MediaImportTask(self).run, padding=5)
   self.importBtn.pack(fill=X, pady=(5, 0))
   ToolTip(self.importBtn, 'Copy (and optionally merge/remux) all checked videos and photos to the destination folder.')
@@ -824,6 +887,17 @@ class MediaImportFrame(UiFrame):
    self.destEntry.delete(0, END)
    self.destEntry.insert(0, fn)
    pmca_media.saveSettings({'import_dest': fn})
+
+ def openDestFolder(self):
+  dest = self.getDestDir()
+  try:
+   pmca_media.openFolder(dest)
+  except Exception as e:
+   print('\nCould not open folder: %s' % e)
+
+ def setProgress(self, pct, text):
+  self.progressBar['value'] = max(0.0, min(100.0, pct))
+  self.progressLabel.configure(text=text)
 
  def setMediaItems(self, items):
   self._items = items
@@ -934,9 +1008,10 @@ class MediaImportFrame(UiFrame):
 
  def setControlsState(self, state):
   for widget in [
-   self.detectBtn, self.srcBrowseBtn, self.scanBtn, self.destBrowseBtn,
+   self.detectBtn, self.srcBrowseBtn, self.scanBtn, self.ejectBtn,
+   self.destBrowseBtn, self.openDestBtn,
    self.selAllBtn, self.selVidBtn, self.selPhotoBtn, self.selNoneBtn,
-   self.mergeCheck, self.remuxCheck, self.importBtn,
+   self.mergeCheck, self.remuxCheck, self.openAfterCheck, self.importBtn,
   ]:
    widget.config(state=state)
 
