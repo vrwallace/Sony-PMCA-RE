@@ -2,6 +2,7 @@
 
 from collections import namedtuple
 from datetime import datetime
+import errno
 import getpass
 import json
 import os
@@ -10,6 +11,14 @@ import subprocess
 import sys
 import tempfile
 import time
+
+
+class MediaImportError(Exception):
+ """User-facing error raised during media discovery, staging, or import."""
+ def __init__(self, message, shortStatus=None):
+  super(MediaImportError, self).__init__(message)
+  self.shortStatus = shortStatus or 'Import failed'
+
 
 MediaItem = namedtuple('MediaItem', 'path, name, kind, category, size, mtime')
 
@@ -123,6 +132,147 @@ def findSonyMounts():
 
  sonyMounts = [r for r in roots if _hasSonyMediaStructure(r)]
  return sonyMounts
+
+
+def _mountUnmountedSonyPartitions(logCb=None):
+ """On Linux, ask udisksctl to mount any unmounted removable Sony SD partition."""
+ if not sys.platform.startswith('linux'):
+  return False
+ if not (shutil.which('lsblk') and shutil.which('udisksctl')):
+  return False
+ log = logCb or (lambda msg: None)
+ mountedAny = False
+ try:
+  res = subprocess.run(
+   ['lsblk', '-J', '-o', 'NAME,PATH,TRAN,VENDOR,FSTYPE,MOUNTPOINT,LABEL'],
+   capture_output=True, text=True, timeout=5,
+  )
+  if res.returncode != 0 or not res.stdout.strip():
+   return False
+  data = json.loads(res.stdout)
+ except Exception:
+  return False
+
+ def _iterCandidates(nodes, parentIsSony=False):
+  for node in nodes or []:
+   vendor = (node.get('vendor') or '').strip().lower()
+   tran = (node.get('tran') or '').strip().lower()
+   isSony = parentIsSony or ('sony' in vendor and tran == 'usb')
+   fstype = (node.get('fstype') or '').strip().lower()
+   label = (node.get('label') or '').strip().upper()
+   mp = (node.get('mountpoint') or '').strip()
+   path = node.get('path') or ''
+   if isSony and path and not mp and fstype in ('vfat', 'exfat', 'fat32', 'fat16', 'msdos', 'ntfs') and label != 'PMHOME':
+    yield path
+   for child in _iterCandidates(node.get('children'), parentIsSony=isSony):
+    yield child
+
+ for devPath in _iterCandidates(data.get('blockdevices')):
+  try:
+   u = subprocess.run(['udisksctl', 'mount', '-b', devPath], capture_output=True, text=True, timeout=10)
+   if u.returncode == 0:
+    log(u.stdout.strip() or ('Mounted %s' % devPath))
+    mountedAny = True
+  except Exception:
+   pass
+ return mountedAny
+
+
+def ensureSonyCardMounted(timeout=8.0, logCb=None):
+ """Ensure a connected Sony camera SD card is mounted, reattaching Linux usb-storage if needed."""
+ mounts = findSonyMounts()
+ if mounts:
+  return mounts
+ if not sys.platform.startswith('linux'):
+  return []
+
+ log = logCb or (lambda msg: None)
+ reattached = False
+ sonyPresent = False
+ try:
+  from ..usb.driver.generic.libusb import reattachSonyMassStorage, hasSonyMassStorageDevice
+  reattached = reattachSonyMassStorage()
+  sonyPresent = reattached or hasSonyMassStorageDevice()
+ except Exception:
+  reattached = False
+  sonyPresent = False
+
+ if reattached:
+  log('Reattached Sony USB storage driver; waiting for SD card to mount...')
+ elif sonyPresent:
+  log('Sony camera detected; waiting for SD card to mount...')
+
+ if not sonyPresent:
+  _mountUnmountedSonyPartitions(logCb=log)
+  return findSonyMounts()
+
+ deadline = time.monotonic() + max(0.5, timeout)
+ lastUdisksTry = 0.0
+ waitBeforeManualMount = time.monotonic() + 2.0
+ while time.monotonic() < deadline:
+  mounts = findSonyMounts()
+  if mounts:
+   return mounts
+  now = time.monotonic()
+  if now >= waitBeforeManualMount and (now - lastUdisksTry >= 1.0):
+   lastUdisksTry = now
+   if _mountUnmountedSonyPartitions(logCb=log):
+    mounts = findSonyMounts()
+    if mounts:
+     return mounts
+  time.sleep(0.25)
+
+ return findSonyMounts()
+
+
+def _resolveRemountedItem(item, mounts):
+ """If item.path disappeared after a remount, locate the matching file on a mounted Sony SD card."""
+ if os.path.isfile(item.path):
+  return item
+ norm = item.path.replace('\\', '/')
+ relSub = None
+ for marker in ('/PRIVATE/', '/MP_ROOT/', '/DCIM/'):
+  pos = norm.upper().find(marker)
+  if pos != -1:
+   relSub = norm[pos + 1:]
+   break
+
+ for mount in mounts:
+  if relSub:
+   candidate = os.path.join(mount, *relSub.split('/'))
+   if os.path.isfile(candidate):
+    try:
+     st = os.stat(candidate)
+     return MediaItem(candidate, item.name, item.kind, item.category, st.st_size, st.st_mtime)
+    except OSError:
+     pass
+  for scanned in scanMedia(mount):
+   if scanned.name == item.name and scanned.size == item.size:
+    return scanned
+ return None
+
+
+def _translateOsError(err, action, path, isSource=False):
+ """Convert low-level OSError into a clear MediaImportError."""
+ code = getattr(err, 'errno', None)
+ name = os.path.basename(path) or path
+ if code == errno.ENOENT or isinstance(err, FileNotFoundError):
+  if isSource:
+   return MediaImportError(
+    'Source file not found: %s. The camera SD card was disconnected or unmounted — reconnect the camera in Mass Storage mode, click Detect, and try again.' % name,
+    shortStatus='SD card disconnected',
+   )
+  return MediaImportError('Destination path not found while %s: %s' % (action, path), shortStatus='Destination not found')
+ if code == errno.ENOSPC:
+  return MediaImportError('Not enough free disk space while %s (%s).' % (action, path), shortStatus='Not enough disk space')
+ if code in (errno.EACCES, errno.EPERM, errno.EROFS) or isinstance(err, PermissionError):
+  return MediaImportError('Permission denied while %s (%s).' % (action, path), shortStatus='Permission denied')
+ if isSource and code in (errno.EIO, errno.ENODEV, errno.ENXIO, errno.ESTALE, errno.ETIMEDOUT):
+  return MediaImportError(
+   'USB read error while %s (%s): %s. Check the USB cable and make sure the camera stays in Mass Storage mode.' % (action, name, err.strerror or err),
+   shortStatus='USB read error',
+  )
+ return MediaImportError('I/O error while %s (%s): %s' % (action, name, err.strerror or err), shortStatus='I/O error')
 
 
 def scanMedia(rootPath):
@@ -276,7 +426,7 @@ def _runFfmpegPipeline(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDeno
   if err is None:
    return
   lastErr = err
- raise Exception('ffmpeg failed: %s' % lastErr)
+ raise MediaImportError('ffmpeg failed: %s' % lastErr, shortStatus='ffmpeg failed')
 
 
 def _concatEscape(path):
@@ -286,29 +436,70 @@ def _concatEscape(path):
 def _copyFileWithProgress(src, dst, baseBytes, totalBytes, label, statusCb=None):
  """Copy a file in 4 MB chunks while reporting byte progress and speed."""
  chunkSize = 4 * 1024 * 1024
- fileSize = os.path.getsize(src)
+ try:
+  fileSize = os.path.getsize(src)
+ except OSError as e:
+  raise _translateOsError(e, 'reading source file', src, isSource=True) from e
  copied = 0
  startTime = time.monotonic()
  lastEmit = 0.0
- with open(src, 'rb') as fsrc, open(dst, 'wb') as fdst:
-  while True:
-   buf = fsrc.read(chunkSize)
-   if not buf:
-    break
-   fdst.write(buf)
-   copied += len(buf)
-   now = time.monotonic()
-   if statusCb and (now - lastEmit >= 0.15 or copied == fileSize):
-    elapsed = max(now - startTime, 0.001)
-    mbps = (copied / (1024.0 * 1024.0)) / elapsed
-    pct = min(100.0, ((baseBytes + copied) * 100.0 / totalBytes)) if totalBytes > 0 else 100.0
-    statusCb(pct, '%s  (%.1f%% • %.1f MB/s)' % (label, pct, mbps))
-    lastEmit = now
+ try:
+  fsrc = open(src, 'rb')
+ except OSError as e:
+  raise _translateOsError(e, 'opening source file', src, isSource=True) from e
+ try:
+  try:
+   fdst = open(dst, 'wb')
+  except OSError as e:
+   raise _translateOsError(e, 'creating destination file', dst, isSource=False) from e
+  try:
+   while True:
+    try:
+     buf = fsrc.read(chunkSize)
+    except OSError as e:
+     raise _translateOsError(e, 'reading source file', src, isSource=True) from e
+    if not buf:
+     break
+    try:
+     fdst.write(buf)
+    except OSError as e:
+     raise _translateOsError(e, 'writing destination file', dst, isSource=False) from e
+    copied += len(buf)
+    now = time.monotonic()
+    if statusCb and (now - lastEmit >= 0.15 or copied == fileSize):
+     elapsed = max(now - startTime, 0.001)
+     mbps = (copied / (1024.0 * 1024.0)) / elapsed
+     pct = min(100.0, ((baseBytes + copied) * 100.0 / totalBytes)) if totalBytes > 0 else 100.0
+     statusCb(pct, '%s  (%.1f%% • %.1f MB/s)' % (label, pct, mbps))
+     lastEmit = now
+  finally:
+   fdst.close()
+ finally:
+  fsrc.close()
  try:
   shutil.copystat(src, dst)
  except OSError:
   pass
  return copied
+
+
+def _copyFileAtomic(src, dst, baseBytes, totalBytes, label, statusCb=None):
+ """Copy src to dst via a .part temp file so interrupted USB transfers never leave partial files."""
+ partPath = dst + '.part'
+ try:
+  copied = _copyFileWithProgress(src, partPath, baseBytes, totalBytes, label, statusCb=statusCb)
+  try:
+   os.replace(partPath, dst)
+  except OSError as e:
+   raise _translateOsError(e, 'finalizing destination file', dst, isSource=False) from e
+  return copied
+ except Exception:
+  try:
+   if os.path.exists(partPath):
+    os.remove(partPath)
+  except OSError:
+   pass
+  raise
 
 
 def openFolder(path):
@@ -472,7 +663,10 @@ def _isCached(destDir, item):
 def _stageVideoLocally(item, destDir, baseBytes, totalCopyBytes, label, logCb, statusCb):
  """Return (localPath, wasCreated, bytesCopied). Reuses verified local cache if already copied."""
  cacheDir = getCacheDir(destDir)
- os.makedirs(cacheDir, exist_ok=True)
+ try:
+  os.makedirs(cacheDir, exist_ok=True)
+ except OSError as e:
+  raise _translateOsError(e, 'creating staging cache folder', cacheDir, isSource=False) from e
  if _isInsideCache(destDir, item) and os.path.isfile(item.path):
   logCb('Using cached local file %s (%s)' % (item.name, formatSize(item.size)))
   return item.path, False, 0
@@ -484,7 +678,10 @@ def _stageVideoLocally(item, destDir, baseBytes, totalCopyBytes, label, logCb, s
  try:
   logCb('%s (%s) to local staging...' % (label, formatSize(item.size)))
   copied = _copyFileWithProgress(item.path, partPath, baseBytes, totalCopyBytes, label, statusCb=statusCb)
-  os.replace(partPath, cachedPath)
+  try:
+   os.replace(partPath, cachedPath)
+  except OSError as e:
+   raise _translateOsError(e, 'finalizing cached file', cachedPath, isSource=False) from e
   return cachedPath, True, copied
  except Exception:
   try:
@@ -500,15 +697,64 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=F
  if not items:
   return []
  if not destDir:
-  raise ValueError('No destination folder specified')
+  raise MediaImportError('No destination folder specified.', shortStatus='No destination folder')
 
- os.makedirs(destDir, exist_ok=True)
+ try:
+  os.makedirs(destDir, exist_ok=True)
+ except OSError as e:
+  raise _translateOsError(e, 'creating destination folder', destDir, isSource=False) from e
+
  log = progressCb or (lambda msg: None)
  report = statusCb or (lambda pct, text: None)
  ffmpeg = shutil.which('ffmpeg')
 
  videos = sorted([it for it in items if it.category == 'video'], key=lambda it: (it.mtime, it.name))
  photos = sorted([it for it in items if it.category == 'photo'], key=lambda it: (it.mtime, it.name))
+
+ if videos and mergeVideos and len(videos) >= 2 and not ffmpeg:
+  raise MediaImportError('ffmpeg is required to merge videos, but was not found in PATH.', shortStatus='ffmpeg not found')
+
+ # Pre-flight check: verify all uncached source files exist, auto-recovering if Linux detached the SD card
+ def _needsSourceFile(it):
+  if it.category == 'video':
+   ext = os.path.splitext(it.name)[1].lower()
+   willStage = (mergeVideos and len(videos) >= 2) or (ffmpeg and ((remuxMts and ext in ('.mts', '.m2ts')) or audioDenoise or videoDenoise))
+   if willStage and _isCached(destDir, it):
+    return False
+  return True
+
+ missingBefore = [it for it in (videos + photos) if _needsSourceFile(it) and not os.path.isfile(it.path)]
+ if missingBefore:
+  report(0.0, 'Checking camera SD card...')
+  mounts = ensureSonyCardMounted(timeout=8.0, logCb=log)
+  if mounts:
+   resolvedVideos = []
+   for v in videos:
+    if _needsSourceFile(v) and not os.path.isfile(v.path):
+     remounted = _resolveRemountedItem(v, mounts)
+     resolvedVideos.append(remounted or v)
+    else:
+     resolvedVideos.append(v)
+   videos = resolvedVideos
+
+   resolvedPhotos = []
+   for p in photos:
+    if not os.path.isfile(p.path):
+     remounted = _resolveRemountedItem(p, mounts)
+     resolvedPhotos.append(remounted or p)
+    else:
+     resolvedPhotos.append(p)
+   photos = resolvedPhotos
+
+ stillMissing = [it for it in (videos + photos) if _needsSourceFile(it) and not os.path.isfile(it.path)]
+ if stillMissing:
+  sample = ', '.join(it.name for it in stillMissing[:3])
+  if len(stillMissing) > 3:
+   sample += ' (+%d more)' % (len(stillMissing) - 3)
+  raise MediaImportError(
+   'Cannot access %s — the camera SD card is not mounted or was disconnected. Make sure the camera is in Mass Storage mode, click Detect, and try again.' % sample,
+   shortStatus='SD card disconnected',
+  )
 
  # Count only bytes that actually need copying (exclude already-cached videos)
  uncachedVideoBytes = 0
@@ -519,6 +765,22 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=F
    continue
   uncachedVideoBytes += v.size
  totalCopyBytes = uncachedVideoBytes + sum(it.size for it in photos)
+
+ # Check destination free space before starting a large copy
+ try:
+  freeBytes = shutil.disk_usage(destDir).free
+  minNeeded = totalCopyBytes
+  if videos and ((mergeVideos and len(videos) >= 2) or (ffmpeg and remuxMts)):
+   minNeeded += sum(v.size for v in videos)
+  if minNeeded > 0 and freeBytes < minNeeded:
+   raise MediaImportError(
+    'Not enough free disk space in %s (need about %s, only %s free).' % (destDir, formatSize(minNeeded), formatSize(freeBytes)),
+    shortStatus='Not enough disk space',
+   )
+ except MediaImportError:
+  raise
+ except OSError:
+  pass
  doneBytes = 0
  outputs = []
  createdCachePaths = []
@@ -613,14 +875,14 @@ def importMedia(items, destDir, mergeVideos=False, remuxMts=True, audioDenoise=F
       log('Warning: ffmpeg not found; copying %s without remux/denoise.' % v.name)
      outPath = _uniquePath(destDir, v.name)
      log('Copying %s -> %s...' % (v.name, os.path.basename(outPath)))
-     doneBytes += _copyFileWithProgress(v.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
+     doneBytes += _copyFileAtomic(v.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
     outputs.append(outPath)
 
   for idx, p in enumerate(photos, 1):
    outPath = _uniquePath(destDir, p.name)
    label = 'Copying %s (%d/%d)' % (p.name, idx, len(photos))
    log('Copying %s -> %s...' % (p.name, os.path.basename(outPath)))
-   doneBytes += _copyFileWithProgress(p.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
+   doneBytes += _copyFileAtomic(p.path, outPath, doneBytes, totalCopyBytes, label, statusCb=report)
    outputs.append(outPath)
  finally:
   if not keepCache:

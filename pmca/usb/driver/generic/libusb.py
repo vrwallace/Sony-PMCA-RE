@@ -12,16 +12,26 @@ def _formatUsbError(e):
   return msg + '\nHint: USB permission denied. Run with sudo (.venv/bin/python) or install 99-sony-pmca.rules into /etc/udev/rules.d/ and reload udev.'
  return msg
 
+_SONY_SPECIAL_PIDS = (0x033a, 0x03e2, 0x02a9, 0x0336)
+
 class _UsbContext(BaseUsbContext):
  def __init__(self, name, classType, driverClass):
   super(_UsbContext, self).__init__('libusb-%s' % name, classType)
   self._driverClass = driverClass
+  self._backends = []
+
+ def __exit__(self, *ex):
+  for backend in self._backends:
+   backend.close()
+  self._backends = []
 
  def listDevices(self, vendor):
   return _listDevices(vendor, self.classType)
 
  def openDevice(self, device):
-  return self._driverClass(UsbBackend(device.handle))
+  backend = UsbBackend(device.handle)
+  self._backends.append(backend)
+  return self._driverClass(backend)
 
 
 class MscContext(_UsbContext):
@@ -30,6 +40,7 @@ class MscContext(_UsbContext):
 
  def openDevice(self, device):
   backend = UsbBackend(device.handle)
+  self._backends.append(backend)
   interface = next((interface for config in device.handle for interface in config), None)
   if interface is None:
    raise Exception('No USB interface found')
@@ -57,18 +68,92 @@ def _listDevices(vendor, classType):
    yield UsbDeviceHandle(dev, dev.idVendor, dev.idProduct)
 
 
+def hasSonyMassStorageDevice(vendor=0x054c):
+ """Return True if a Sony camera in normal Mass Storage mode is currently connected."""
+ try:
+  devices = list(usb.core.find(find_all=True, idVendor=vendor))
+ except Exception:
+  return False
+ for dev in devices:
+  if dev.idProduct in _SONY_SPECIAL_PIDS:
+   continue
+  try:
+   iface = next((i for c in dev for i in c), None)
+   if iface and iface.bInterfaceClass == USB_CLASS_MSC:
+    return True
+  except Exception:
+   pass
+  finally:
+   try:
+    usb.util.dispose_resources(dev)
+   except Exception:
+    pass
+ return False
+
+
+def reattachSonyMassStorage(vendor=0x054c):
+ """Reattach Linux usb-storage kernel driver to any detached Sony mass storage camera."""
+ if not sys.platform.startswith('linux'):
+  return False
+ reattached = False
+ try:
+  devices = list(usb.core.find(find_all=True, idVendor=vendor))
+ except Exception:
+  return False
+ for dev in devices:
+  if dev.idProduct in _SONY_SPECIAL_PIDS:
+   continue
+  try:
+   iface = next((i for c in dev for i in c), None)
+   if iface and iface.bInterfaceClass == USB_CLASS_MSC and not dev.is_kernel_driver_active(0):
+    dev.attach_kernel_driver(0)
+    reattached = True
+  except Exception:
+   pass
+  finally:
+   try:
+    usb.util.dispose_resources(dev)
+   except Exception:
+    pass
+ return reattached
+
+
 class UsbBackend(BaseUsbBackend):
  """Bulk reading and writing to USB devices"""
 
  def __init__(self, device):
   self.dev = device
   self.dev.default_timeout = 5000
+  self._detachedKernelDriver = False
+  self._closed = False
 
- def __del__(self):
+ def close(self):
+  if self._closed:
+   return
+  self._closed = True
+  try:
+   usb.util.release_interface(self.dev, 0)
+  except Exception:
+   pass
+  if sys.platform.startswith('linux'):
+   try:
+    shouldReattach = self._detachedKernelDriver and self.dev.idProduct not in _SONY_SPECIAL_PIDS
+    if not shouldReattach and self.dev.idProduct not in _SONY_SPECIAL_PIDS:
+     iface = next((i for c in self.dev for i in c), None)
+     if iface and iface.bInterfaceClass == USB_CLASS_MSC and not self.dev.is_kernel_driver_active(0):
+      shouldReattach = True
+    if shouldReattach:
+     self.dev.attach_kernel_driver(0)
+   except Exception:
+    pass
+   self._detachedKernelDriver = False
   try:
    usb.util.dispose_resources(self.dev)
   except Exception:
    pass
+
+ def __del__(self):
+  self.close()
 
  def getId(self):
   return self.dev.idVendor, self.dev.idProduct
@@ -83,6 +168,7 @@ class UsbBackend(BaseUsbBackend):
   try:
    if self.dev.is_kernel_driver_active(0):
     self.dev.detach_kernel_driver(0)
+    self._detachedKernelDriver = True
   except NotImplementedError:
    pass
   except usb.core.USBError as e:

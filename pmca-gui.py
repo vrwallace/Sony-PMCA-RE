@@ -252,6 +252,45 @@ class TweakApplyTask(BackgroundTask):
   self.ui.cancel()
 
 
+class MediaDetectTask(BackgroundTask):
+ """Task to detect (and on Linux auto-reattach/mount) a connected Sony camera SD card"""
+ def __init__(self, ui, quiet=False):
+  super(MediaDetectTask, self).__init__(ui)
+  self.quiet = quiet
+
+ def doBefore(self):
+  self.ui.setControlsState(DISABLED)
+  if not self.quiet:
+   self.ui.setProgress(0.0, 'Detecting Sony SD card...')
+
+ def do(self, arg):
+  try:
+   mounts = pmca_media.ensureSonyCardMounted(
+    timeout=4.0 if self.quiet else 8.0,
+    logCb=None if self.quiet else print,
+   )
+   if not mounts:
+    return None, []
+   srcDir = mounts[0]
+   items = pmca_media.scanMedia(srcDir)
+   return srcDir, items
+  except Exception as e:
+   if not self.quiet:
+    print('\nError detecting Sony SD card: %s' % e)
+   return None, []
+
+ def doAfter(self, result):
+  srcDir, items = result
+  if srcDir:
+   self.ui.setSourceDir(srcDir)
+   self.ui.setMediaItems(items)
+   self.ui.setProgress(0.0, 'Ready')
+  elif not self.quiet:
+   print('\nNo mounted Sony SD card found. Connect the camera in Mass Storage mode or click Browse...')
+   self.ui.setProgress(0.0, 'No Sony SD card found')
+  self.ui.setControlsState(NORMAL)
+
+
 class MediaScanTask(BackgroundTask):
  """Task to scan a mounted Sony SD card or folder for videos and photos"""
  def doBefore(self):
@@ -261,22 +300,34 @@ class MediaScanTask(BackgroundTask):
  def do(self, srcDir):
   try:
    if not srcDir:
-    mounts = pmca_media.findSonyMounts()
+    mounts = pmca_media.ensureSonyCardMounted(timeout=8.0, logCb=print)
     if mounts:
      srcDir = mounts[0]
     else:
-     return srcDir, []
+     return srcDir, [], 'No mounted Sony SD card found. Connect the camera in Mass Storage mode or click Browse...'
+   elif not os.path.isdir(srcDir):
+    if srcDir.startswith(('/media/', '/run/media/', '/mnt/')):
+     mounts = pmca_media.ensureSonyCardMounted(timeout=8.0, logCb=print)
+     if mounts:
+      srcDir = mounts[0]
+    if not os.path.isdir(srcDir):
+     return srcDir, [], 'Source folder is not available: %s. Reconnect the camera in Mass Storage mode and click Detect.' % srcDir
    items = pmca_media.scanMedia(srcDir)
-   return srcDir, items
-  except Exception:
-   traceback.print_exc()
-   return srcDir, []
+   return srcDir, items, None
+  except Exception as e:
+   print('\nError scanning %s: %s' % (srcDir or 'source', e))
+   return srcDir, [], 'Scan failed'
 
  def doAfter(self, result):
-  srcDir, items = result
+  srcDir, items, errMsg = result
   if srcDir:
    self.ui.setSourceDir(srcDir)
   self.ui.setMediaItems(items)
+  if errMsg:
+   print('\n%s' % errMsg)
+   self.ui.setProgress(0.0, 'Source folder not found')
+  else:
+   self.ui.setProgress(0.0, 'Ready')
   self.ui.setControlsState(NORMAL)
 
 
@@ -314,6 +365,9 @@ class MediaImportTask(BackgroundTask):
    print('\nPlease select an import destination folder.')
    return None
   pmca_media.saveSettings({'import_dest': destDir})
+  root = self.ui.master
+  if hasattr(root, 'setUsbBusy'):
+   root.setUsbBusy(True)
   self.ui.setControlsState(DISABLED)
   self.ui.setProgress(0.0, 'Starting import...')
   return items, destDir, mergeVideos, remuxMts, audioDenoise, videoDenoise, keepCache, openAfter
@@ -338,12 +392,23 @@ class MediaImportTask(BackgroundTask):
     statusCb=onStatus,
    )
    return destDir, outputs, openAfter
+  except pmca_media.MediaImportError as e:
+   print('Error: %s' % e)
+   self.ui.run(lambda s=e.shortStatus: self.ui.setProgress(0.0, s))
+   return None
+  except OSError as e:
+   print('Error: %s' % e)
+   self.ui.run(lambda: self.ui.setProgress(0.0, 'File/USB I/O error'))
+   return None
   except Exception:
    traceback.print_exc()
    self.ui.run(lambda: self.ui.setProgress(0.0, 'Import failed (see log)'))
    return None
 
  def doAfter(self, result):
+  root = self.ui.master
+  if hasattr(root, 'setUsbBusy'):
+   root.setUsbBusy(False)
   self.ui.setControlsState(NORMAL)
   self.ui.updateCacheButton()
   if result:
@@ -916,12 +981,7 @@ class MediaImportFrame(UiFrame):
   return self.destEntry.get().strip()
 
  def autoDetect(self, quiet=False):
-  mounts = pmca_media.findSonyMounts()
-  if mounts:
-   self.setSourceDir(mounts[0])
-   MediaScanTask(self).run()
-  elif not quiet:
-   print('\nNo mounted Sony SD card found. Connect the camera in Mass Storage mode or click Browse...')
+  MediaDetectTask(self, quiet=quiet).run()
 
  def browseSource(self):
   initial = self.getSourceDir() or '/media'
