@@ -367,16 +367,38 @@ def _probeDuration(path):
  return 0.0
 
 
-def _buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=False, useNvenc=False, copyAll=False):
- cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y'] + inputArgs
+def _findVaapiDevice():
+ """Return the first accessible Linux VAAPI render node (Intel/AMD GPU), or None."""
+ if not sys.platform.startswith('linux'):
+  return None
+ driDir = '/dev/dri'
+ if not os.path.isdir(driDir):
+  return None
+ try:
+  for name in sorted(os.listdir(driDir)):
+   if name.startswith('renderD'):
+    path = os.path.join(driDir, name)
+    if os.access(path, os.R_OK | os.W_OK):
+     return path
+ except OSError:
+  pass
+ return None
+
+
+def _buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=False, videoEncoder='x264', vaapiDevice=None, copyAll=False):
+ cmd = [ffmpeg, '-hide_banner', '-loglevel', 'error', '-y']
+ if videoDenoise and videoEncoder == 'vaapi' and vaapiDevice:
+  cmd += ['-vaapi_device', vaapiDevice]
+ cmd += inputArgs
  if copyAll:
   return cmd + ['-c', 'copy', '-movflags', '+faststart', outPath]
  if videoDenoise:
-  cmd += ['-vf', 'hqdn3d=3:2:4:3']
-  if useNvenc:
-   cmd += ['-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '20', '-pix_fmt', 'yuv420p']
+  if videoEncoder == 'nvenc':
+   cmd += ['-vf', 'hqdn3d=3:2:4:3', '-c:v', 'h264_nvenc', '-preset', 'p5', '-cq', '20', '-pix_fmt', 'yuv420p']
+  elif videoEncoder == 'vaapi' and vaapiDevice:
+   cmd += ['-vf', 'hqdn3d=3:2:4:3,format=nv12,hwupload', '-c:v', 'h264_vaapi', '-qp', '20']
   else:
-   cmd += ['-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p']
+   cmd += ['-vf', 'hqdn3d=3:2:4:3', '-c:v', 'libx264', '-preset', 'medium', '-crf', '18', '-pix_fmt', 'yuv420p']
  else:
   cmd += ['-c:v', 'copy']
  if audioDenoise:
@@ -406,19 +428,37 @@ def _runFfmpegOne(cmd, outPath, totalDuration=0.0, label='', statusCb=None):
  rc = proc.wait()
  if rc == 0 and os.path.isfile(outPath):
   return None
+ try:
+  if os.path.isfile(outPath):
+   os.remove(outPath)
+ except OSError:
+  pass
  return stderrText or ('ffmpeg exited with code %d' % rc)
 
 
 def _runFfmpegPipeline(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=False, totalDuration=0.0, label='Processing', statusCb=None):
  attempts = []
- if videoDenoise and os.path.exists('/dev/nvidia0'):
-  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=audioDenoise, videoDenoise=True, useNvenc=True))
- attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=audioDenoise, videoDenoise=videoDenoise, useNvenc=False))
- if audioDenoise:
-  # Fallback if source clip has no audio stream
-  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=videoDenoise, useNvenc=False))
- if not videoDenoise and not audioDenoise:
-  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, copyAll=True))
+ if videoDenoise:
+  vaapiDev = _findVaapiDevice()
+  encoders = []
+  if os.path.exists('/dev/nvidia0'):
+   encoders.append('nvenc')
+  if vaapiDev:
+   encoders.append('vaapi')
+  encoders.append('x264')
+  for enc in encoders:
+   attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=audioDenoise, videoDenoise=True, videoEncoder=enc, vaapiDevice=vaapiDev))
+  if audioDenoise:
+   # Fallback if source clip has no audio stream
+   for enc in encoders:
+    attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=True, videoEncoder=enc, vaapiDevice=vaapiDev))
+ else:
+  attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=audioDenoise, videoDenoise=False))
+  if audioDenoise:
+   # Fallback if source clip has no audio stream
+   attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, audioDenoise=False, videoDenoise=False))
+  else:
+   attempts.append(_buildFfmpegCmd(ffmpeg, inputArgs, outPath, copyAll=True))
 
  lastErr = ''
  for cmd in attempts:

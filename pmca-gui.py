@@ -926,7 +926,7 @@ class MediaImportFrame(UiFrame):
   self.videoDenoiseVar = BooleanVar(value=False)
   self.videoDenoiseCheck = Checkbutton(nrFrame, text='Video noise reduction (slower)', variable=self.videoDenoiseVar)
   self.videoDenoiseCheck.pack(side=LEFT, padx=(10, 0))
-  ToolTip(self.videoDenoiseCheck, 'Smooth high-ISO video grain using ffmpeg hqdn3d. Re-encodes video (uses NVIDIA GPU if available, otherwise libx264 CRF 18).')
+  ToolTip(self.videoDenoiseCheck, 'Smooth high-ISO video grain using ffmpeg hqdn3d. Re-encodes video (uses NVIDIA NVENC or Intel/AMD VAAPI GPU if available, otherwise CPU libx264 CRF 18).')
 
   cacheFrame = Frame(self)
   cacheFrame.pack(fill=X, pady=(4, 0))
